@@ -1,0 +1,121 @@
+# Tests and the TV's IPK on every push and pull request; a tag (v1.3.0) also publishes a GitHub release with the IPK,
+# its checksum and a webOS Homebrew Channel manifest. The tag must match pkg/appinfo.json's version.
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # the versions the releases so far were built with
+  ZIG_VERSION: "0.17.1"
+  ZIGBUILD_VERSION: "0.24.1"
+  ARES_CLI_VERSION: "3.2.6"
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Tests
+        run: cargo test --workspace
+
+  ipk:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: armv7-unknown-linux-gnueabi
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: armv7
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Tools (zig, cargo-zigbuild, ares-package)
+        run: |
+          pip install "ziglang==$ZIG_VERSION"
+          cargo install cargo-zigbuild --version "$ZIGBUILD_VERSION" --locked
+          npm install -g "@webos-tools/cli@$ARES_CLI_VERSION"
+      - name: Build the IPK
+        run: |
+          export ARES="$(npm prefix -g)/bin"
+          ./tools/release.sh
+      - name: Check the version
+        id: version
+        run: |
+          version=$(python3 -c "import json; print(json.load(open('pkg/appinfo.json'))['version'])")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ "${GITHUB_REF_NAME}" != "v$version" ]; then
+            echo "::error::the tag ${GITHUB_REF_NAME} isn't pkg/appinfo.json's version ($version)"
+            exit 1
+          fi
+          ls -la build/*.ipk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ipk-${{ steps.version.outputs.version }}
+          path: build/*.ipk
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: [test, ipk]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Notes, checksum and Homebrew Channel manifest
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          ipk=$(ls dist/*.ipk)
+          name=$(basename "$ipk")
+          (cd dist && sha256sum "$name" > "$name.sha256")
+          # this version's part of the changelog
+          awk -v v="$version" '$0 ~ "^## "v" " {on=1; next} /^## / {on=0} on' CHANGELOG.md > notes.md
+          [ -s notes.md ] || echo "Version $version." > notes.md
+          python3 - "$version" "$name" "$(cut -d' ' -f1 "dist/$name.sha256")" <<'EOF'
+          import json, os, sys
+          version, name, sha = sys.argv[1:]
+          info = json.load(open("pkg/appinfo.json"))
+          repo = os.environ["GITHUB_REPOSITORY"]
+          manifest = {
+              "id": info["id"],
+              "version": version,
+              "type": "native",
+              "title": info.get("title", "Crunchyroll"),
+              "appDescription": "Crunchyroll as a native app for LG webOS TVs.",
+              "iconUri": f"https://raw.githubusercontent.com/{repo}/v{version}/pkg/icon.png",
+              "sourceUrl": f"https://github.com/{repo}",
+              "rootRequired": False,
+              "ipkUrl": f"https://github.com/{repo}/releases/download/v{version}/{name}",
+              "ipkHash": {"sha256": sha},
+          }
+          json.dump(manifest, open(f"dist/{info['id']}.manifest.json", "w"), indent=2)
+          EOF
+          ls -la dist
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --title "Crunchyroll ${GITHUB_REF_NAME}" \
+            --notes-file notes.md \
+            --verify-tag
