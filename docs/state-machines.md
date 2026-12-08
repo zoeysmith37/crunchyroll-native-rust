@@ -232,11 +232,12 @@ cleared once the player reports a position within 3 s of the target, or after 3 
 sent). Holding an arrow doubles the jump every 0.5 s from 5 s, up to 300 s and a tenth of the video (60 s with the
 bar out of view); a new press starts at 5 s.
 
-Size and timing (`subtitle_scale`, `subtitle_delay_ms`, from Settings when the page is shown): the subtitles menu's
-last two lines open **Size** and **Timing** menus over the same button. Moving their focus (keys or pointer) shows
-that choice at once (a preview, not saved); OK saves it to Settings and goes back to the subtitles menu; Back goes
+Size, timing and colour (`subtitle_scale`, `subtitle_delay_ms`, `subtitle_colour`, from Settings when the page is
+shown): the subtitle settings button (drawn subtitles only) opens a menu of the three, each opening its own menu over
+the same button. Moving their focus (keys or pointer) shows
+that choice at once (a preview, not saved); OK saves it to Settings and goes back to the subtitle settings menu; Back goes
 back without it; a click beside the menu, Left or Right close it without it (**I15**: what's drawn always ends up
-what Settings say, unless a size or timing menu is open).
+what Settings say, unless a size, timing or colour menu is open).
 
 Invariants: **I10b** a video that stops while playing is picked up again by itself a few times before it asks for
 OK, and never starts playing by itself after stopping while paused; **I11** only the newest request's answer is taken; **I12** leaving cancels whatever is still being

@@ -1,6 +1,16 @@
 # Changelog
 
-## 1.3.1 — 2026-12-08
+## 1.4.0 — 2026-12-08
+
+### Added
+
+- **Subtitle colour**: white, yellow, cyan, green or pink, in Settings → Playback and in the player.
+- **A subtitle settings button in the player**, next to Subtitles, for size, timing and colour. These used to be
+  tucked away at the bottom of the subtitles menu. Each one still previews live as you move through it.
+
+### Changed
+
+- The player's buttons no longer show their names underneath. They didn't fit and weren't needed.
 
 ### Fixed
 

@@ -37,6 +37,8 @@ pub struct Settings {
     pub subtitle_size: String,
     /// drawn subtitles shown this many milliseconds later (earlier when negative)
     pub subtitle_delay_ms: i32,
+    /// drawn subtitles' colour: white, yellow, cyan, green, pink
+    pub subtitle_colour: String,
     /// the player's controls drawn smaller
     pub small_controls: bool,
     /// detailed log lines in crunchy.log (also `CRUNCHY_DEBUG=1`)
@@ -70,6 +72,7 @@ impl Default for Settings {
             skip_for: 10,
             subtitle_size: "normal".into(),
             subtitle_delay_ms: 0,
+            subtitle_colour: "white".into(),
             small_controls: false,
             debug_log: false,
             continue_first: false,
@@ -143,6 +146,7 @@ enum Row {
     SkipFor,
     SubtitleSize,
     SubtitleTiming,
+    SubtitleColour,
     ControlsSize,
     DebugLog,
     FirstRow,
@@ -167,6 +171,7 @@ impl Row {
             Row::SkipFor => t("Show “Skip intro”"),
             Row::SubtitleSize => t("Subtitle size"),
             Row::SubtitleTiming => t("Subtitle timing"),
+            Row::SubtitleColour => t("Subtitle colour"),
             Row::ControlsSize => t("Controls size"),
             Row::DebugLog => t("Detailed log"),
             Row::FirstRow => t("First row"),
@@ -191,6 +196,7 @@ impl Row {
             Row::SkipFor => Icon::Skip,
             Row::SubtitleSize => Icon::TextSize,
             Row::SubtitleTiming => Icon::Clock,
+            Row::SubtitleColour => Icon::Sparkles,
             Row::ControlsSize => Icon::TextSize,
             Row::DebugLog => Icon::Info,
             Row::FirstRow => Icon::Rows,
@@ -249,6 +255,25 @@ pub fn subtitle_sizes() -> Vec<(String, String)> {
         .collect()
 }
 
+/// Subtitle colour's choices.
+pub fn subtitle_colours() -> Vec<(String, String)> {
+    [("white", t("White")), ("yellow", t("Yellow")), ("cyan", t("Cyan")), ("green", t("Green")), ("pink", t("Pink"))]
+        .iter()
+        .map(|(value, label)| (value.to_string(), label.to_string()))
+        .collect()
+}
+
+/// The colour drawn subtitles are filled with (white for anything unknown).
+pub fn subtitle_colour_of(colour: &str) -> Color {
+    match colour {
+        "yellow" => Color(1.0, 0.92, 0.23, 1.0),
+        "cyan" => Color(0.35, 0.9, 1.0, 1.0),
+        "green" => Color(0.5, 1.0, 0.45, 1.0),
+        "pink" => Color(1.0, 0.6, 0.82, 1.0),
+        _ => Color(1.0, 1.0, 1.0, 1.0),
+    }
+}
+
 /// Subtitle timing's choices, here and in the player's menu.
 pub fn subtitle_delays() -> Vec<(String, String)> {
     SUBTITLE_DELAYS.iter().map(|ms| (ms.to_string(), delay_label(*ms))).collect()
@@ -261,7 +286,7 @@ fn sections() -> Vec<(&'static str, Vec<Row>)> {
     vec![
         (
             t("PLAYBACK"),
-            vec![Row::Quality, Row::Subtitles, Row::SubtitleSize, Row::SubtitleTiming, Row::Previews, Row::SkipFor, Row::ControlsSize],
+            vec![Row::Quality, Row::Subtitles, Row::SubtitleSize, Row::SubtitleTiming, Row::SubtitleColour, Row::Previews, Row::SkipFor, Row::ControlsSize],
         ),
         (t("HOME"), vec![Row::FirstRow, Row::Interface, Row::Clock]),
         (t("DISPLAY"), vec![Row::Resolution]),
@@ -292,6 +317,7 @@ fn options(row: Row, state: &State) -> Vec<(String, String)> {
         Row::SkipFor => [5, 10, 15, 30].iter().map(|seconds| (seconds.to_string(), tr!("{} seconds", seconds))).collect(),
         Row::SubtitleSize => subtitle_sizes(),
         Row::SubtitleTiming => subtitle_delays(),
+        Row::SubtitleColour => subtitle_colours(),
         Row::FirstRow => pairs(&[("suggestions", t("Suggestions")), ("continue", t("Continue watching"))]),
         Row::Interface => pairs(&[("full", t("Full")), ("lite", t("Lite"))]),
         Row::ControlsSize => pairs(&[("normal", t("Normal")), ("small", t("Small"))]),
@@ -334,6 +360,7 @@ fn value(row: Row, state: &State) -> Option<String> {
         Row::SkipFor => s.skip_for.to_string(),
         Row::SubtitleSize => s.subtitle_size.clone(),
         Row::SubtitleTiming => s.subtitle_delay_ms.to_string(),
+        Row::SubtitleColour => s.subtitle_colour.clone(),
         Row::ControlsSize => if s.small_controls { "small" } else { "normal" }.into(),
         Row::DebugLog => if s.debug_log { "yes" } else { "no" }.into(),
         Row::OpenLastProfile => if s.open_last_profile { "yes" } else { "no" }.into(),
@@ -393,6 +420,7 @@ impl SettingsPage {
             Row::SkipFor => s.skip_for = chosen.parse().unwrap_or(10),
             Row::SubtitleSize => s.subtitle_size = chosen.into(),
             Row::SubtitleTiming => s.subtitle_delay_ms = chosen.parse().unwrap_or(0),
+            Row::SubtitleColour => s.subtitle_colour = chosen.into(),
             Row::ControlsSize => s.small_controls = chosen == "small",
             Row::DebugLog => s.debug_log = chosen == "yes",
             Row::OpenLastProfile => s.open_last_profile = chosen == "yes",
