@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.1.0 — 2026-12-08
+
+### Added
+
+- **Subtitles drawn by the app.** The player plays the clean picture and draws Crunchyroll's subtitle files (ASS and
+  WebVTT) over it: dialogue at the bottom (above the controls while they show), signs at the top, white with a dark
+  outline. Changing the language or turning them off is instant, with no black screen. Languages the font hasn't got
+  (Arabic, Hindi, Tamil, Telugu, Thai, Chinese, Japanese, Korean) are still burned into the picture, as is a file
+  that couldn't be read. Signs placed over the picture show at the top instead.
+
+### Changed
+
+- **Settings → Playback → Subtitles now does something**: "Drawn by the app" (the default, set once for everyone,
+  since the setting was never read before) or "Burned into the video".
+- Burned-in subtitles and quality changes play from the stream session already open instead of looking the video up
+  and opening another: the picture is back sooner, and the account doesn't hold two streams meanwhile.
+- **Video quality**: "4K (2160p)" is gone (it played at 1080p: Crunchyroll's streams stop there; a saved 4K is now
+  1080p), and "Automatic" is called what it does, "Best (up to 1080p)".
+
+
 ## 1.0.9 — 2026-12-08
 
 ### Changed

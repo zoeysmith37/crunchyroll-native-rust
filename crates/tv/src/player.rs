@@ -10,6 +10,8 @@ use crunchy_core::crunchyroll_rs::Crunchyroll;
 use crunchy_core::crunchyroll_rs::media::Stream;
 use crunchy_player::Status;
 
+use std::sync::Arc;
+
 /// What to play: the audio and subtitles wanted, the tallest picture, and where to start.
 #[derive(Clone, Debug)]
 pub struct Wanted {
@@ -19,6 +21,40 @@ pub struct Wanted {
     pub subtitles: Option<String>,
     pub max_height: u32,
     pub from: Duration,
+    /// subtitles drawn by the app where it can (Settings: "Drawn by the app"), else burned into the picture
+    pub drawn: bool,
+}
+
+/// A subtitle file the app can draw.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SoftSub {
+    pub locale: String,
+    pub url: String,
+    pub format: String,
+}
+
+/// What becomes of the subtitles wanted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SubtitlePlan {
+    None,
+    /// the app draws this file over a clean picture
+    Drawn(SoftSub),
+    /// the stream with this language burned in
+    Burned(String),
+}
+
+/// The subtitles `wanted` with audio in `audio`: none when off or the audio's language already; drawn when that's
+/// wanted (`drawn`) and the font has the language; else burned in when the stream has it that way; else drawn
+/// anyway when there's a file (better than nothing).
+pub fn plan(wanted: Option<&str>, audio: &str, drawn: bool, soft: &[SoftSub], hard: &[String]) -> SubtitlePlan {
+    let Some(wanted) = wanted.filter(|wanted| *wanted != "off" && *wanted != audio) else { return SubtitlePlan::None };
+    let file = soft.iter().find(|sub| sub.locale == wanted && crunchy_core::subtitles::drawable(&sub.locale));
+    match file {
+        Some(file) if drawn => SubtitlePlan::Drawn(file.clone()),
+        _ if hard.iter().any(|locale| locale == wanted) => SubtitlePlan::Burned(wanted.to_string()),
+        Some(file) => SubtitlePlan::Drawn(file.clone()),
+        None => SubtitlePlan::None,
+    }
 }
 
 /// What a stream offers the player's menus: the audio versions and the subtitles that can be burned in.
@@ -31,12 +67,32 @@ pub struct Tracks {
     pub audios: Vec<(String, String)>,
     /// the language burned in, if any
     pub subtitle: Option<String>,
+    /// the languages that can be burned in
     pub subtitles: Vec<String>,
+    /// the subtitle files the app can draw (every language the stream has a file for)
+    pub soft: Vec<SoftSub>,
+    /// the file drawn over the picture from the start, if any
+    pub drawn: Option<SoftSub>,
+}
+
+impl Tracks {
+    /// Every subtitle language there is, either way, sorted.
+    pub fn languages(&self) -> Vec<String> {
+        let mut all: Vec<String> = self
+            .subtitles
+            .iter()
+            .cloned()
+            .chain(self.soft.iter().filter(|sub| crunchy_core::subtitles::drawable(&sub.locale)).map(|sub| sub.locale.clone()))
+            .collect();
+        all.sort();
+        all.dedup();
+        all
+    }
 }
 
 #[cfg(target_os = "linux")]
 impl Tracks {
-    fn of(id: &str, stream: &Stream, subtitles: Option<&str>) -> Tracks {
+    fn of(id: &str, stream: &Stream, wanted: &Wanted) -> Tracks {
         let mut audios: Vec<(String, String)> =
             stream.versions.iter().map(|version| (version.audio_locale.to_string(), version.id.clone())).collect();
         if audios.is_empty() {
@@ -44,22 +100,25 @@ impl Tracks {
         }
         let mut hard_subs: Vec<String> = stream.hard_subs.keys().map(|locale| locale.to_string()).collect();
         hard_subs.sort();
-        Tracks {
-            id: id.to_string(),
-            audio: stream.audio_locale.to_string(),
-            audios,
-            subtitle: burned_in(stream, subtitles).map(|locale| locale.to_string()),
-            subtitles: hard_subs,
-        }
+        let soft: Vec<SoftSub> = stream
+            .subtitles
+            .iter()
+            .map(|sub| SoftSub { locale: sub.locale.to_string(), url: sub.url.clone(), format: sub.format.clone() })
+            .collect();
+        let audio = stream.audio_locale.to_string();
+        let (subtitle, drawn) = match plan(wanted.subtitles.as_deref(), &audio, wanted.drawn, &soft, &hard_subs) {
+            SubtitlePlan::None => (None, None),
+            SubtitlePlan::Drawn(file) => (None, Some(file)),
+            SubtitlePlan::Burned(locale) => (Some(locale), None),
+        };
+        Tracks { id: id.to_string(), audio, audios, subtitle, subtitles: hard_subs, soft, drawn }
     }
-}
 
-/// The subtitles to burn in: the ones wanted, unless the audio is already their language.
-#[cfg(target_os = "linux")]
-fn burned_in(stream: &Stream, wanted: Option<&str>) -> Option<crunchy_core::crunchyroll_rs::Locale> {
-    wanted
-        .filter(|wanted| *wanted != stream.audio_locale.to_string())
-        .and_then(|wanted| stream.hard_subs.keys().find(|locale| locale.to_string() == wanted).cloned())
+    /// The burned-in language as the stream names it.
+    fn burned(&self, stream: &Stream) -> Option<crunchy_core::crunchyroll_rs::Locale> {
+        let wanted = self.subtitle.as_deref()?;
+        stream.hard_subs.keys().find(|locale| locale.to_string() == wanted).cloned()
+    }
 }
 
 /// A stream being played; dropping it stops playback, then releases the stream.
@@ -71,7 +130,7 @@ pub struct Playback {
     pub tracks: Tracks,
     /// where the stream's seek thumbnails are (a BIF file), when it has them
     pub bif: Option<String>,
-    _stream: Option<Release>,
+    stream: Option<Arc<StreamHandle>>,
 }
 
 impl Playback {
@@ -109,7 +168,12 @@ impl Playback {
         // the first picture takes a moment, like a stream's
         let until = std::time::Instant::now() + Duration::from_secs(2);
         let clock = Clock { base: from, since: Some(until), duration, loading_until: Some(until) };
-        Playback { clock: std::sync::Mutex::new(clock), tracks, bif: None, _stream: None }
+        Playback { clock: std::sync::Mutex::new(clock), tracks, bif: None, stream: None }
+    }
+
+    /// The stream session this plays from: held, it stays open (for [`open`] to use again) after this stops.
+    pub fn stream_handle(&self) -> Option<Arc<StreamHandle>> {
+        self.stream.clone()
     }
 }
 
@@ -166,13 +230,25 @@ impl Clock {
     }
 }
 
-/// A stream open at Crunchyroll, which counts how many an account has: released when dropped.
-struct Release {
+/// A stream session open at Crunchyroll (they count against the account): released when the last holder drops it.
+/// Changing the subtitles or the quality of the same version plays from it again instead of opening another.
+pub struct StreamHandle {
+    /// the version it's of
+    id: String,
+    #[cfg(target_os = "linux")]
     stream: Option<Stream>,
+    #[cfg(target_os = "linux")]
     runtime: tokio::runtime::Handle,
 }
 
-impl Drop for Release {
+impl StreamHandle {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for StreamHandle {
     fn drop(&mut self) {
         if let Some(stream) = self.stream.take() {
             self.runtime.spawn(async move {
@@ -183,7 +259,7 @@ impl Drop for Release {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub async fn open(_: &Crunchyroll, _: &str, _: &Wanted) -> Result<Playback> {
+pub async fn open(_: &Crunchyroll, _: &str, _: &Wanted, _: Option<Arc<StreamHandle>>) -> Result<Playback> {
     // a key of the interface's table: the screen says it in its language
     anyhow::bail!(crate::app::i18n::Text::Key("Videos play on the TV"))
 }
@@ -220,11 +296,27 @@ pub async fn warm(crunchy: &Crunchyroll, content_id: &str, audio: Option<&str>) 
 }
 
 #[cfg(target_os = "linux")]
-pub async fn open(crunchy: &Crunchyroll, content_id: &str, wanted: &Wanted) -> Result<Playback> {
+pub async fn open(
+    crunchy: &Crunchyroll,
+    content_id: &str,
+    wanted: &Wanted,
+    reuse: Option<Arc<StreamHandle>>,
+) -> Result<Playback> {
     use anyhow::Context;
     use crunchy_core::crunchyroll_rs::media::{Episode, Movie};
 
     let started = std::time::Instant::now();
+    // the same version again (other subtitles, another quality): the stream session already open, no lookups
+    if let Some(handle) = reuse.filter(|handle| handle.id == content_id)
+        && let Some(stream) = handle.stream.as_ref()
+    {
+        let tracks = Tracks::of(&handle.id, stream, wanted);
+        let bif = bif_link(&stream.bifs);
+        let burn = tracks.burned(stream);
+        let player = tv::start(crunchy, &handle.id, stream, burn, wanted.max_height, wanted.from).await?;
+        eprintln!("player: the stream open already, played again in {:?}", started.elapsed());
+        return Ok(Playback { player, tracks, bif, stream: Some(handle) });
+    }
     let warmed = WARM.lock().unwrap().take().filter(|(id, audio, at, _)| {
         id == content_id && audio.as_deref() == wanted.audio.as_deref() && at.elapsed() < WARM_FOR
     });
@@ -245,13 +337,14 @@ pub async fn open(crunchy: &Crunchyroll, content_id: &str, wanted: &Wanted) -> R
     };
     let stream = stream.context("asking for the stream")?;
     eprintln!("player: stream answered in {:?}", started.elapsed());
-    let tracks = Tracks::of(&id, &stream, wanted.subtitles.as_deref());
+    let tracks = Tracks::of(&id, &stream, wanted);
     let bif = bif_link(&stream.bifs);
     eprintln!("player: seek thumbnails {}", if bif.is_some() { "in the stream" } else { "none" });
-    let release = Release { stream: Some(stream), runtime: tokio::runtime::Handle::current() };
-    let stream = release.stream.as_ref().unwrap();
-    let player = tv::start(crunchy, &id, stream, wanted.subtitles.as_deref(), wanted.max_height, wanted.from).await?;
-    Ok(Playback { player, tracks, bif, _stream: Some(release) })
+    let burn = tracks.burned(&stream);
+    let handle = Arc::new(StreamHandle { id: id.clone(), stream: Some(stream), runtime: tokio::runtime::Handle::current() });
+    let stream = handle.stream.as_ref().expect("stream");
+    let player = tv::start(crunchy, &id, stream, burn, wanted.max_height, wanted.from).await?;
+    Ok(Playback { player, tracks, bif, stream: Some(handle) })
 }
 
 /// The seek thumbnails' link in a play answer: a string, or a list whose first entry is one.
@@ -296,12 +389,12 @@ mod tv {
         crunchy: &Crunchyroll,
         content_id: &str,
         stream: &Stream,
-        subtitles: Option<&str>,
+        burn: Option<crunchy_core::crunchyroll_rs::Locale>,
         max_height: u32,
         from: Duration,
     ) -> Result<Player> {
         let started = Instant::now();
-        let data = match super::burned_in(stream, subtitles) {
+        let data = match burn {
             Some(locale) => stream.stream_data(Some(locale)).await?,
             None => None,
         };
@@ -380,5 +473,28 @@ mod tv {
             .map(|segment| Segment { url: segment.url.clone(), range: segment.range, duration: segment.length })
             .collect();
         Ok((Rendition { track, segments }, init))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sub(locale: &str) -> SoftSub {
+        SoftSub { locale: locale.into(), url: format!("u/{locale}"), format: "ass".into() }
+    }
+
+    #[test]
+    fn which_subtitles_are_drawn_and_which_burned_in() {
+        let soft = [sub("en-US"), sub("ar-SA"), sub("fr-FR")];
+        let hard = ["en-US".to_string(), "ar-SA".to_string()];
+        assert_eq!(plan(Some("en-US"), "ja-JP", true, &soft, &hard), SubtitlePlan::Drawn(sub("en-US")));
+        assert_eq!(plan(Some("en-US"), "ja-JP", false, &soft, &hard), SubtitlePlan::Burned("en-US".into()));
+        assert_eq!(plan(Some("ar-SA"), "ja-JP", true, &soft, &hard), SubtitlePlan::Burned("ar-SA".into()), "the font has no Arabic");
+        assert_eq!(plan(Some("fr-FR"), "ja-JP", false, &soft, &hard), SubtitlePlan::Drawn(sub("fr-FR")), "no burned-in French: drawn anyway");
+        assert_eq!(plan(Some("en-US"), "en-US", true, &soft, &hard), SubtitlePlan::None, "not over audio in the same language");
+        assert_eq!(plan(Some("off"), "ja-JP", true, &soft, &hard), SubtitlePlan::None);
+        assert_eq!(plan(None, "ja-JP", true, &soft, &hard), SubtitlePlan::None);
+        assert_eq!(plan(Some("pt-BR"), "ja-JP", true, &soft, &hard), SubtitlePlan::None, "a language there's neither of");
     }
 }

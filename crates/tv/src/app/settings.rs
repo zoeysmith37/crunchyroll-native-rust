@@ -24,9 +24,9 @@ use super::{Env, Nav, Page, State};
 pub struct Settings {
     #[serde(skip)]
     path: PathBuf,
-    /// adaptive, 2160p, 1080p, 720p, 480p, 360p, 240p (for the player)
+    /// adaptive (the best there is, up to 1080p: Crunchyroll has nothing taller), 1080p, 720p, 480p, 360p, 240p
     pub video_quality: String,
-    /// hardsub or softsub (for the player)
+    /// softsub (drawn by the app where its font has the language, else burned in) or hardsub (always burned in)
     pub subtitles: String,
     /// seek thumbnails (for the player)
     pub previews: bool,
@@ -51,6 +51,8 @@ pub struct Settings {
     pub open_last_profile: bool,
     /// the interface's language: "auto" (the TV's), or en, es, pt, fr, de or it
     pub ui_language: String,
+    /// which of the one-time changes to saved settings ([`Settings::migrate`]) were made
+    pub version: u32,
 }
 
 impl Default for Settings {
@@ -58,7 +60,7 @@ impl Default for Settings {
         Settings {
             path: PathBuf::new(),
             video_quality: "adaptive".into(),
-            subtitles: "hardsub".into(),
+            subtitles: "softsub".into(),
             previews: true,
             skip_for: 10,
             small_controls: false,
@@ -71,9 +73,13 @@ impl Default for Settings {
             last_profile: None,
             open_last_profile: false,
             ui_language: "auto".into(),
+            version: 0,
         }
     }
 }
+
+/// The settings' current version: see [`Settings::migrate`].
+const VERSION: u32 = 1;
 
 impl Settings {
     pub fn load(dir: &Path) -> Settings {
@@ -81,7 +87,21 @@ impl Settings {
         let mut settings: Settings =
             std::fs::read(&path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
         settings.path = path;
+        settings.migrate();
         settings
+    }
+
+    /// One-time changes to saved settings. 1: subtitles drawn by the app (the setting existed, but nothing read it:
+    /// every choice played burned-in ones, so it's set to the new default), and 4K, never played (Crunchyroll's
+    /// streams stop at 1080p), is 1080p.
+    fn migrate(&mut self) {
+        if self.version < 1 {
+            self.subtitles = "softsub".into();
+            if self.video_quality == "2160p" {
+                self.video_quality = "1080p".into();
+            }
+        }
+        self.version = VERSION;
     }
 
     pub fn save(&self) {
@@ -200,8 +220,7 @@ fn options(row: Row, state: &State) -> Vec<(String, String)> {
     let pairs = |list: &[(&str, &str)]| list.iter().map(|(v, l)| (v.to_string(), l.to_string())).collect();
     match row {
         Row::Quality => pairs(&[
-            ("adaptive", t("Automatic")),
-            ("2160p", "4K (2160p)"),
+            ("adaptive", t("Best (up to 1080p)")),
             ("1080p", "Full HD (1080p)"),
             ("720p", "HD (720p)"),
             ("480p", "SD (480p)"),
@@ -517,6 +536,22 @@ fn draw_row_box(ui: &mut Ui, r: Rect, focused: bool) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn old_settings_get_drawn_subtitles_and_lose_4k_once() {
+        let dir = std::env::temp_dir().join(format!("crunchy-settings-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(dir.join("settings.json"), r#"{"video_quality":"2160p","subtitles":"hardsub"}"#).unwrap();
+        let mut settings = Settings::load(&dir);
+        assert_eq!(settings.subtitles, "softsub", "the dead setting starts on the new default");
+        assert_eq!(settings.video_quality, "1080p");
+        assert_eq!(settings.version, super::VERSION);
+        // chosen afterwards, it stays
+        settings.subtitles = "hardsub".into();
+        settings.save();
+        assert_eq!(Settings::load(&dir).subtitles, "hardsub");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::Settings;
 
     #[test]

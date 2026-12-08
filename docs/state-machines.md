@@ -211,6 +211,21 @@ Implicit state from `requested`/`request`, `playback`, `started`, `failed`, `sto
 | any | Back | | (page closed) | playhead saved, `StopPlay{request}` |
 | any | menu change (audio/subtitles/quality) | | Opening (same position) | new `request` |
 
+Subtitles (`wanted.subtitles`, `wanted.drawn` from Settings, `drawn_sub`, `subs`, `held_stream`): what a language
+becomes is `player::plan` — off or the audio's own language: none; drawn by the app when Settings say so and the font
+has it (Latin, Greek, Cyrillic); else burned in when the stream has it that way; else drawn anyway.
+
+| From | Choice / event | To | Effect |
+|---|---|---|---|
+| clean picture, drawn `a` or none | drawn `b` or off | clean picture, drawn `b` or none | at once: `Subtitles{url}` if not read yet (`subs` dropped) |
+| any | a burned-in language, or anything from burned-in | Opening (same position) | `held_stream` kept: the worker plays from the open stream session |
+| drawn `a` | `Subtitles(url)` | lines shown | only for the file wanted now |
+| drawn `a` | `SubtitlesFailed(url)` | burned-in `a` (reopen) if the stream has it, else none and a toast | |
+| Opening | `Playback` | its `tracks.drawn` shown | `held_stream` dropped (the new playback holds the session) |
+
+Lines show at the position the player last reported run on while playing (it reports 4 times a second), at most
+0.5 s past it; none while scrubbing or a seek is being taken in.
+
 Seeking: `jump` (the knob moved, not yet sent) → after 700 ms of rest, or OK on the bar → `seeking(target)` (sent) →
 cleared once the player reports a position within 3 s of the target, or after 3 s. The bar shows `jump`, else the
 `seeking` target, else the player's position (**I14**: the knob never shows the position from before a seek that was
@@ -225,6 +240,8 @@ opened; **I13** an `Adjacent` request is always answered, so `adjacent` never st
 
 `newest` (highest request asked), `stopped` (highest request stopped), `opening: (request, task)`.
 
+- The stream session of the playback opened last is kept as a `Weak`: while the page still holds it (a reopen of
+  the same version), `open` plays from it instead of a new session; if that fails, once more with a new one.
 - `want(r)`: `newest = max(newest, r)`. `stop(r)`: `stopped = max(stopped, r)`; the task opening a request ≤ `r` is
   aborted.
 - `r` is current iff `newest == r && stopped < r`.
@@ -339,6 +356,16 @@ screen, which then failed the same way (SM-1.2). *Fix:* `session::refused()` tel
 (RUSTSEC-2026-0387) and `curve25519-dalek` (RUSTSEC-2026-0620, AVX-512 only) come in through `jsonwebtoken`, which
 crunchyroll-rs only uses for `insecure_decode` (reading a claim from the access token, no signatures), so none of their
 code runs; `chrono` and `ttf-parser` are unmaintained, not vulnerable.
+
+### Settings that weren't connected (December 2026)
+
+- **Subtitles: "Drawn by the app"** was read by nothing: every choice played burned-in subtitles. It now draws them
+  (above), and is the default; settings version 1 moves everyone to it once.
+- **Video quality: "4K (2160p)"** played at 1080p (the cap in `max_height`; Crunchyroll has nothing taller): gone,
+  saved ones moved to 1080p. **"Automatic"** never adapted (one rendition for the whole video): it's called what it
+  is, "Best (up to 1080p)".
+- The rest (previews, skip button, controls size, detailed log, first row, lite, clock, resolution, top bar tabs,
+  interface language, the profile's languages, open last profile) are read where they say.
 
 ### Checked and fine
 

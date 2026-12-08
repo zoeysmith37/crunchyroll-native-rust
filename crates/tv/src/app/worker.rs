@@ -85,6 +85,8 @@ pub enum Command {
     Play { id: String, wanted: Wanted, request: u64 },
     /// the player closed: no request up to this one is wanted any more
     StopPlay { request: u64 },
+    /// a subtitle file to draw (its link and format)
+    Subtitles { url: String, format: String },
     /// where an episode or movie was left, in seconds
     SavePlayhead { id: String, seconds: u32 },
     /// the episode after (or before) this one
@@ -166,6 +168,9 @@ pub enum Event {
     Playback(String, u64, Arc<Playback>),
     /// it couldn't be played (its id, the request, why)
     PlaybackFailed(String, u64, Text),
+    /// a subtitle file, read (by its link)
+    Subtitles(String, Arc<crunchy_core::subtitles::Track>),
+    SubtitlesFailed(String),
     /// the episode after (or before) the one with this id, if there's one; `failed`: it couldn't be looked up (so
     /// `None` doesn't mean there's none)
     Adjacent { id: String, forward: bool, card: Option<Card>, failed: bool },
@@ -212,6 +217,9 @@ struct Shared {
     /// which [`Command::Play`] is wanted: requests only grow, so the newest one asked and the newest one stopped
     /// decide it whatever order the commands' tasks run in ([`PlayRequests`])
     plays: PlayRequests,
+    /// the stream session played last, while the player still holds it: the same version opened again (other
+    /// subtitles, another quality) plays from it instead of a new one
+    open_stream: std::sync::Mutex<std::sync::Weak<player::StreamHandle>>,
 }
 
 /// Keys for requests whose answers have to be told from older ones of the same kind.
@@ -262,6 +270,7 @@ impl Worker {
                         session_gen: AtomicU64::new(0),
                         profiles: Mutex::new(None),
                         plays: PlayRequests::default(),
+                        open_stream: std::sync::Mutex::new(std::sync::Weak::new()),
                     });
                     let images = shared.dir.join("images");
                     tokio::task::spawn_blocking(move || trim_images(&images));
@@ -790,6 +799,23 @@ async fn handle(shared: &Arc<Shared>, command: Command) -> Result<()> {
         },
         Command::Play { id, wanted, request } => play(shared, id, wanted, request).await,
         Command::StopPlay { request } => shared.plays.stop(request),
+        Command::Subtitles { url, format } => {
+            let read = async {
+                let bytes = fetch(&shared.http, &url).await?;
+                tokio::task::spawn_blocking(move || crunchy_core::subtitles::parse(&bytes, &format)).await?
+            }
+            .await;
+            match read {
+                Ok(track) => {
+                    eprintln!("crunchy: subtitles: {} lines", track.cues.len());
+                    let _ = shared.events.send(Event::Subtitles(url, Arc::new(track)));
+                }
+                Err(error) => {
+                    let _ = shared.events.send(Event::SubtitlesFailed(url));
+                    return Err(error);
+                }
+            }
+        }
         Command::Warm { id, audio } => player::warm(&crunchy(shared).await?, &id, audio.as_deref()).await,
         // the player's own requests go on quietly when they fail: the video plays on without them
         Command::SavePlayhead { id, seconds } => {
@@ -985,9 +1011,20 @@ async fn play(shared: &Arc<Shared>, id: String, wanted: Wanted, request: u64) {
             return;
         }
     };
+    let reuse = shared.open_stream.lock().unwrap().upgrade().filter(|handle| handle.id() == id);
     let task = {
         let (id, wanted) = (id.clone(), wanted.clone());
-        tokio::spawn(async move { player::open(&crunchy, &id, &wanted).await })
+        tokio::spawn(async move {
+            let reused = reuse.is_some();
+            match player::open(&crunchy, &id, &wanted, reuse).await {
+                // the session may have run out meanwhile: a fresh one
+                Err(error) if reused => {
+                    eprintln!("crunchy: playing again from the open stream failed ({error:#}); opening it anew");
+                    player::open(&crunchy, &id, &wanted, None).await
+                }
+                opened => opened,
+            }
+        })
     };
     shared.plays.opening(request, task.abort_handle());
     let opened = task.await;
@@ -996,7 +1033,12 @@ async fn play(shared: &Arc<Shared>, id: String, wanted: Wanted, request: u64) {
         // cancelled by a newer request or by the player closing
         Err(error) if error.is_cancelled() => return,
         Err(error) => Event::PlaybackFailed(id, request, Text::Plain(format!("{error}"))),
-        Ok(Ok(playback)) if current => Event::Playback(id, request, Arc::new(playback)),
+        Ok(Ok(playback)) if current => {
+            if let Some(handle) = playback.stream_handle() {
+                *shared.open_stream.lock().unwrap() = Arc::downgrade(&handle);
+            }
+            Event::Playback(id, request, Arc::new(playback))
+        }
         // opened just as it stopped being wanted: dropping it here unloads it at once
         Ok(Ok(_)) => return,
         Ok(Err(error)) => {

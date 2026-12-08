@@ -20,9 +20,8 @@ use crunchy_player::State as PlayState;
 
 use crate::gfx::{Color, Font, Icon, Rect};
 use crate::platform::{self, Key};
-#[cfg(not(target_os = "linux"))]
 use crate::player::Tracks;
-use crate::player::{Playback, Wanted};
+use crate::player::{Playback, SoftSub, StreamHandle, SubtitlePlan, Wanted, plan};
 
 use super::i18n::{Text, t, tr};
 use super::languages;
@@ -180,6 +179,15 @@ pub struct PlayerPage {
     retry_at: Option<Instant>,
     /// a seek sent and not yet taken in by the player: where to, and when
     seeking: Option<(Duration, Instant)>,
+    /// the stream session of what played, kept while the same version is opened again (other subtitles, another
+    /// quality) so the worker plays from it instead of opening another
+    held_stream: Option<Arc<StreamHandle>>,
+    /// the subtitle file drawn over the picture (switched at once, without reopening), and once read, its lines
+    drawn_sub: Option<SoftSub>,
+    subs: Option<(String, Arc<crunchy_core::subtitles::Track>)>,
+    /// the position the player reported last and when it changed: subtitles go by it between its updates (4 a
+    /// second), so they don't come up to a quarter of a second late
+    clock: Option<(Duration, Instant)>,
     /// it was playing (not paused) when last seen, and the times it was picked up again after stopping
     was_playing: bool,
     resumes: u32,
@@ -253,7 +261,7 @@ impl PlayerPage {
         let now = Instant::now();
         PlayerPage {
             card,
-            wanted: Wanted { audio: None, subtitles: None, max_height: 1080, from },
+            wanted: Wanted { audio: None, subtitles: None, max_height: 1080, from, drawn: true },
             requested: None,
             request: 0,
             playback: None,
@@ -267,6 +275,10 @@ impl PlayerPage {
             retries: 0,
             retry_at: None,
             seeking: None,
+            held_stream: None,
+            drawn_sub: None,
+            subs: None,
+            clock: None,
             was_playing: false,
             resumes: 0,
             state_logged: None,
@@ -358,6 +370,7 @@ impl PlayerPage {
         self.failed = None;
         self.jump = None;
         self.seeking = None;
+        self.clock = None;
         self.ended_at = None;
         self.menu = None;
         self.skip_active = None;
@@ -384,6 +397,8 @@ impl PlayerPage {
             audio,
             audios: vec![("ja-JP".into(), "DEMO".into()), ("es-419".into(), "DEMO".into()), ("en-US".into(), "DEMO".into())],
             subtitles,
+            soft: Vec::new(),
+            drawn: None,
         };
         let duration = Duration::from_secs(self.card.episode.as_ref().map_or(1440, |e| e.duration_secs) as u64);
         self.playback = Some(Arc::new(Playback::simulated(duration, self.wanted.from, tracks)));
@@ -399,6 +414,8 @@ impl PlayerPage {
         let position = self.position();
         self.save(worker, position);
         self.wanted.from = position;
+        // the same version: its stream session is played from again (this one stops, the session stays open)
+        self.held_stream = self.playback.as_ref().and_then(|playback| playback.stream_handle());
         let id = id
             .or_else(|| self.playback.as_ref().map(|playback| playback.tracks.id.clone()))
             .unwrap_or_else(|| self.card.id.clone());
@@ -408,6 +425,7 @@ impl PlayerPage {
     /// Plays another episode from its start, the one playing left at `left_at`.
     fn change(&mut self, worker: &Worker, card: Card, left_at: Duration) {
         self.save(worker, left_at);
+        self.held_stream = None;
         self.card = card;
         self.wanted.from = Duration::ZERO;
         self.rating = None;
@@ -560,7 +578,7 @@ impl PlayerPage {
         }
         let tracks = self.playback.as_ref().map(|playback| &playback.tracks);
         let mut right = Vec::new();
-        if tracks.is_some_and(|tracks| !tracks.subtitles.is_empty()) {
+        if tracks.is_some_and(|tracks| !tracks.languages().is_empty()) {
             right.push(Control::Subtitles);
         }
         if tracks.is_some_and(|tracks| tracks.audios.len() > 1) {
@@ -624,6 +642,38 @@ impl PlayerPage {
         self.failed = Some(message);
     }
 
+    /// Subtitles in `value` ("off" for none): drawn ones change at once; only going to or from burned-in ones
+    /// opens the stream again.
+    fn choose_subtitles(&mut self, worker: &Worker, value: String) {
+        self.wanted.subtitles = Some(value.clone());
+        let Some(tracks) = self.playback.as_ref().map(|playback| playback.tracks.clone()) else {
+            return self.reopen(worker, None);
+        };
+        match subtitle_change(&tracks, &value, self.wanted.drawn) {
+            SubtitleChange::Draw(file) => self.draw_subtitles_from(worker, file),
+            SubtitleChange::Reopen => {
+                self.draw_subtitles_from(worker, None);
+                self.reopen(worker, None);
+            }
+        }
+    }
+
+    /// Draws `file` over the picture from now on (asked for if it isn't read yet), or nothing.
+    fn draw_subtitles_from(&mut self, worker: &Worker, file: Option<SoftSub>) {
+        if self.drawn_sub == file {
+            return;
+        }
+        if self.subs.as_ref().is_some_and(|(url, _)| file.as_ref().is_none_or(|file| file.url != *url)) {
+            self.subs = None;
+        }
+        if let Some(file) = &file
+            && self.subs.is_none()
+        {
+            self.send(worker, Command::Subtitles { url: file.url.clone(), format: file.format.clone() });
+        }
+        self.drawn_sub = file;
+    }
+
     fn failed_to_start(&mut self, message: Text) {
         platform::want_video_window(false);
         self.playback = None;
@@ -634,6 +684,7 @@ impl PlayerPage {
         } else {
             eprintln!("crunchy: couldn't start ({}); giving up", message.get());
             self.failed = Some(message);
+            self.held_stream = None;
         }
     }
 
@@ -744,8 +795,9 @@ impl PlayerPage {
         let Some(tracks) = self.playback.as_ref().map(|playback| &playback.tracks) else { return };
         let (options, current): (Vec<String>, String) = match kind {
             MenuKind::Subtitles => {
-                let options = std::iter::once("off".to_string()).chain(tracks.subtitles.iter().cloned()).collect();
-                (options, tracks.subtitle.clone().unwrap_or_else(|| "off".into()))
+                let options = std::iter::once("off".to_string()).chain(tracks.languages()).collect();
+                let current = self.drawn_sub.as_ref().map(|sub| sub.locale.clone()).or_else(|| tracks.subtitle.clone());
+                (options, current.unwrap_or_else(|| "off".into()))
             }
             MenuKind::Audio => (tracks.audios.iter().map(|(code, _)| code.clone()).collect(), tracks.audio.clone()),
             MenuKind::Quality => {
@@ -777,10 +829,7 @@ impl PlayerPage {
 
     fn choose(&mut self, kind: MenuKind, value: String, env: &mut Env) {
         match kind {
-            MenuKind::Subtitles => {
-                self.wanted.subtitles = Some(value);
-                self.reopen(env.worker, None);
-            }
+            MenuKind::Subtitles => self.choose_subtitles(env.worker, value),
             MenuKind::Audio => {
                 let id = self
                     .playback
@@ -872,6 +921,35 @@ impl PlayerPage {
                 Some(texture)
             }
             None => self.thumb_shown.and_then(|shown| ui.images.get(ui.worker, &link(shown), THUMB_W as u32)),
+        }
+    }
+
+    /// The subtitle lines on screen at `at`: dialogue at the bottom (above the controls while they show), signs at
+    /// the top, white with a dark outline.
+    fn draw_subtitles(&self, ui: &mut Ui, at: Duration) {
+        let Some((_, track)) = &self.subs else { return };
+        let size = 46.0;
+        let line_h = size * 1.3;
+        let max_w = SCREEN_W - 2.0 * 160.0;
+        let mut bottom_lines = Vec::new();
+        let mut top_lines = Vec::new();
+        for cue in track.at(at) {
+            let lines = if cue.top { &mut top_lines } else { &mut bottom_lines };
+            for line in cue.text.lines() {
+                lines.extend(ui.gfx.wrap(Font::SemiBold, size, line, max_w, 4));
+            }
+        }
+        if bottom_lines.is_empty() && top_lines.is_empty() {
+            return;
+        }
+        // above the title and bar while the controls show, low on the picture while they don't
+        let lowest = SCREEN_H - 72.0 - (SCREEN_H - 72.0 - self.y(TITLE_Y) + 32.0) * self.shown;
+        let first = lowest - line_h * bottom_lines.len() as f32;
+        for (index, line) in bottom_lines.iter().enumerate() {
+            outlined(ui, line, size, first + index as f32 * line_h);
+        }
+        for (index, line) in top_lines.iter().enumerate() {
+            outlined(ui, line, size, 64.0 + index as f32 * line_h);
         }
     }
 
@@ -1100,6 +1178,7 @@ impl Page for PlayerPage {
         self.wanted.audio = env.state.account.audio();
         self.wanted.subtitles = profile.map(|profile| profile.subtitle_language.clone()).filter(|s| !s.is_empty());
         self.wanted.max_height = max_height(&env.state.settings.video_quality);
+        self.wanted.drawn = env.state.settings.subtitles != "hardsub";
         if self.card.kind == Kind::Episode {
             self.send(env.worker, Command::EpisodeRating(self.card.id.clone()));
         }
@@ -1113,6 +1192,8 @@ impl Page for PlayerPage {
                 if *request == self.request && self.requested.as_ref() == Some(id) && self.playback.is_none() =>
             {
                 self.playback = Some(playback.clone());
+                self.held_stream = None;
+                self.draw_subtitles_from(env.worker, playback.tracks.drawn.clone());
                 self.saved_at = Instant::now();
                 self.activity = Instant::now();
                 self.prefetch_next(env.worker);
@@ -1125,6 +1206,22 @@ impl Page for PlayerPage {
             }
             Event::PlaybackFailed(id, request, message) if *request == self.request && self.requested.as_ref() == Some(id) => {
                 self.failed_to_start(message.clone())
+            }
+            Event::Subtitles(url, track) if self.drawn_sub.as_ref().is_some_and(|sub| sub.url == *url) => {
+                self.subs = Some((url.clone(), track.clone()));
+            }
+            Event::SubtitlesFailed(url) if self.drawn_sub.as_ref().is_some_and(|sub| sub.url == *url) => {
+                let locale = self.drawn_sub.take().map(|sub| sub.locale).unwrap_or_default();
+                let burnable =
+                    self.playback.as_ref().is_some_and(|playback| playback.tracks.subtitles.iter().any(|l| *l == locale));
+                if burnable {
+                    // burned into the picture instead, for this episode
+                    eprintln!("crunchy: the {locale} subtitle file couldn't be read; burned in instead");
+                    self.wanted.drawn = false;
+                    self.reopen(env.worker, None);
+                } else {
+                    self.say(Text::Key("Couldn’t load the subtitles"));
+                }
             }
             Event::SkipEvents(id, events) if *id == self.skips_for => {
                 let parts: Vec<String> = events.iter().map(|e| format!("{} {:.0}-{:.0} s", e.kind, e.start, e.end)).collect();
@@ -1308,7 +1405,11 @@ impl Page for PlayerPage {
             self.jump = None;
         }
         let status = playback.status();
-        let (shown, still_seeking) = shown_position(self.seeking, status.position, Instant::now());
+        let now = Instant::now();
+        if self.clock.is_none_or(|(at, _)| at != status.position) {
+            self.clock = Some((status.position, now));
+        }
+        let (shown, still_seeking) = shown_position(self.seeking, status.position, now);
         if !still_seeking {
             self.seeking = None;
         }
@@ -1441,6 +1542,10 @@ impl Page for PlayerPage {
         if self.demo {
             draw_demo_picture(ui);
         }
+        if self.jump.is_none() && !still_seeking {
+            let at = smooth_position(self.clock, status.state == PlayState::Playing, now);
+            self.draw_subtitles(ui, at);
+        }
         if self.shown > 0.0 {
             self.draw_controls(ui, shown, status.duration, paused, self.shown, thumb);
         }
@@ -1491,6 +1596,45 @@ impl Page for PlayerPage {
 
     fn finished(&self) -> bool {
         self.done
+    }
+}
+
+/// What choosing subtitles in `value` takes, with `tracks` playing.
+#[derive(Debug, PartialEq, Eq)]
+enum SubtitleChange {
+    /// drawn ones (or none) over the same picture: at once
+    Draw(Option<SoftSub>),
+    /// to, from or between burned-in ones: another picture
+    Reopen,
+}
+
+fn subtitle_change(tracks: &Tracks, value: &str, drawn: bool) -> SubtitleChange {
+    let burned = tracks.subtitle.is_some();
+    match plan(Some(value), &tracks.audio, drawn, &tracks.soft, &tracks.subtitles) {
+        SubtitlePlan::Drawn(file) if !burned => SubtitleChange::Draw(Some(file)),
+        SubtitlePlan::None if !burned => SubtitleChange::Draw(None),
+        _ => SubtitleChange::Reopen,
+    }
+}
+
+/// A line centred across the picture at `y`, in white over a dark outline (readable on any picture).
+fn outlined(ui: &mut Ui, text: &str, size: f32, y: f32) {
+    let w = ui.gfx.measure(Font::SemiBold, size, text);
+    let x = (SCREEN_W - w) / 2.0;
+    let edge = Color(0.0, 0.0, 0.0, 0.85);
+    for (dx, dy) in [(-2.5, 0.0), (2.5, 0.0), (0.0, -2.5), (0.0, 2.5), (-1.8, -1.8), (1.8, -1.8), (-1.8, 1.8), (1.8, 1.8)] {
+        ui.gfx.text(Font::SemiBold, size, x + dx, y + dy, text, edge, None);
+    }
+    ui.gfx.text(Font::SemiBold, size, x, y, text, Color(1.0, 1.0, 1.0, 1.0), None);
+}
+
+/// The picture's position for the subtitles: the last one reported, run on while it plays (the player reports 4
+/// times a second), never more than half a second past it.
+fn smooth_position(clock: Option<(Duration, Instant)>, playing: bool, now: Instant) -> Duration {
+    match clock {
+        Some((at, since)) if playing => at + now.duration_since(since).min(Duration::from_millis(500)),
+        Some((at, _)) => at,
+        None => Duration::ZERO,
     }
 }
 
@@ -1568,7 +1712,7 @@ fn option_name(kind: MenuKind, value: &str) -> String {
     match kind {
         MenuKind::Subtitles if value == "off" => t("Off").into(),
         MenuKind::Subtitles | MenuKind::Audio => language_name(value),
-        MenuKind::Quality if value == "adaptive" => t("Auto").into(),
+        MenuKind::Quality if value == "adaptive" => t("Best").into(),
         MenuKind::Quality => value.into(),
     }
 }
@@ -1724,6 +1868,74 @@ mod tests {
         // never held for long, whatever the player says
         assert_eq!(shown_position(seeking, Duration::from_secs(120), now + SEEK_HOLD), (Duration::from_secs(120), false));
         assert_eq!(shown_position(None, Duration::from_secs(120), now), (Duration::from_secs(120), false));
+    }
+
+    fn sub(locale: &str) -> SoftSub {
+        SoftSub { locale: locale.into(), url: format!("https://cdn/{locale}.ass"), format: "ass".into() }
+    }
+
+    fn tracks(burned: Option<&str>) -> Tracks {
+        Tracks {
+            id: "V".into(),
+            audio: "ja-JP".into(),
+            audios: vec![("ja-JP".into(), "V".into())],
+            subtitle: burned.map(String::from),
+            subtitles: vec!["ar-SA".into(), "en-US".into(), "es-419".into()],
+            soft: vec![sub("en-US"), sub("es-419"), sub("ar-SA"), sub("de-DE")],
+            drawn: None,
+        }
+    }
+
+    #[test]
+    fn drawn_subtitles_change_at_once_and_burned_ones_reopen() {
+        let drawn = tracks(None);
+        // before: every change reopened the stream (the picture went black)
+        assert_eq!(subtitle_change(&drawn, "es-419", true), SubtitleChange::Draw(Some(sub("es-419"))));
+        assert_eq!(subtitle_change(&drawn, "off", true), SubtitleChange::Draw(None), "off is instant too");
+        assert_eq!(subtitle_change(&drawn, "de-DE", true), SubtitleChange::Draw(Some(sub("de-DE"))), "a file but no burned-in stream");
+        // the font has no Arabic: burned in, so another picture
+        assert_eq!(subtitle_change(&drawn, "ar-SA", true), SubtitleChange::Reopen);
+        // from burned-in ones, anything takes another picture (the text is in it)
+        assert_eq!(subtitle_change(&tracks(Some("en-US")), "es-419", true), SubtitleChange::Reopen);
+        assert_eq!(subtitle_change(&tracks(Some("en-US")), "off", true), SubtitleChange::Reopen);
+        // "Burned into the video" in Settings: as before
+        assert_eq!(subtitle_change(&drawn, "es-419", false), SubtitleChange::Reopen);
+    }
+
+    #[test]
+    fn the_menu_offers_every_language_either_way() {
+        assert_eq!(tracks(None).languages(), vec!["ar-SA", "de-DE", "en-US", "es-419"]);
+    }
+
+    #[test]
+    fn a_subtitle_file_is_asked_for_once_and_switching_drops_the_old_one() {
+        let (worker, mut commands, _events) = Worker::detached();
+        let mut state = state();
+        let mut page = PlayerPage::new(episode("E1"));
+        page.draw_subtitles_from(&worker, Some(sub("en-US")));
+        assert!(matches!(&sent(&mut commands)[..], [Command::Subtitles { url, .. }] if url.ends_with("en-US.ass")));
+        page.draw_subtitles_from(&worker, Some(sub("en-US")));
+        assert!(sent(&mut commands).is_empty(), "the same file isn't asked for twice");
+        let track = Arc::new(crunchy_core::subtitles::Track::default());
+        let mut env = Env { worker: &worker, state: &mut state };
+        // a late answer for another file isn't taken
+        page.event(&Event::Subtitles("https://cdn/es-419.ass".into(), track.clone()), &mut env);
+        assert!(page.subs.is_none());
+        page.event(&Event::Subtitles(sub("en-US").url, track), &mut env);
+        assert!(page.subs.is_some());
+        page.draw_subtitles_from(&worker, Some(sub("es-419")));
+        assert!(page.subs.is_none(), "the English lines don't stay up under Spanish");
+        page.draw_subtitles_from(&worker, None);
+        assert!(page.drawn_sub.is_none());
+    }
+
+    #[test]
+    fn subtitles_keep_time_between_the_players_updates() {
+        let now = Instant::now();
+        let clock = Some((Duration::from_secs(10), now));
+        assert_eq!(smooth_position(clock, true, now + Duration::from_millis(200)), Duration::from_millis(10_200));
+        assert_eq!(smooth_position(clock, true, now + Duration::from_secs(5)), Duration::from_millis(10_500), "never runs far ahead");
+        assert_eq!(smooth_position(clock, false, now + Duration::from_millis(200)), Duration::from_secs(10), "paused stays put");
     }
 
     #[test]
