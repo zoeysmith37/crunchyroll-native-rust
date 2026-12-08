@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.3.1 — 2026-12-08
+
+### Fixed
+
+- **Mark season as watched marks the right season.** Getting to it meant crossing the other season tabs, and each
+  one opened as you went, so it marked the last season instead of yours. It now marks the season you started from,
+  or the one you picked with OK on the way.
+- **Subtitles come back straight after a seek.** They waited up to 3 seconds for the player to land exactly on the
+  target, which is longer than most lines, so the line you landed in never showed. They now follow the picture from
+  the moment it plays.
+
 ## 1.3.0 — 2026-12-08
 
 ### Added

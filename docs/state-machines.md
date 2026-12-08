@@ -223,7 +223,7 @@ has it (Latin, Greek, Cyrillic); else burned in when the stream has it that way;
 | drawn `a` | `SubtitlesFailed(url)` | burned-in `a` (reopen) if the stream has it, else none and a toast | |
 | Opening | `Playback` | its `tracks.drawn` shown | `held_stream` dropped (the new playback holds the session) |
 
-Lines show at the position the player last reported run on while playing (it reports 4 times a second), at most
+After a seek, lines follow the player's position as soon as it's within 10 s before the target (the keyframe the picture starts on) rather than waiting out the bar's hold. Lines show at the position the player last reported run on while playing (it reports 4 times a second), at most
 0.5 s past it; none while scrubbing or a seek is being taken in.
 
 Seeking: `jump` (the knob moved, not yet sent) → after 700 ms of rest, or OK on the bar → `seeking(target)` (sent) →

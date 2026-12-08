@@ -1800,7 +1800,7 @@ impl Page for PlayerPage {
         if self.demo {
             draw_demo_picture(ui);
         }
-        if self.jump.is_none() && !still_seeking {
+        if self.jump.is_none() && subtitles_follow(self.seeking, status.position) {
             let at = subtitle_time(smooth_position(self.clock, status.state == PlayState::Playing, now), self.subtitle_delay_ms);
             self.draw_subtitles(ui, at);
         }
@@ -1910,6 +1910,21 @@ fn jump_step(held: Duration, seeing: bool, duration: Duration) -> u64 {
     // a tenth of the video, but never under the first steps (a short clip still moves)
     let step = step.min((duration.as_secs() / 10).max(2 * JUMP_FIRST));
     if seeing { step } else { step.min(JUMP_BLIND_MAX) }
+}
+
+/// How far before a seek's target the picture can start: it starts on the keyframe before it (segments are a few
+/// seconds long).
+const KEYFRAME_SLACK: Duration = Duration::from_secs(10);
+
+/// Whether the subtitles can go by the position the player reports: not while it still reports where the picture
+/// was before a seek. Unlike the bar, they don't wait for it to come within `SEEK_NEAR` of the target: the picture
+/// starts on the keyframe before it, often further back than that, and the line it's in is the one to show (they
+/// used to stay away for up to `SEEK_HOLD`, past the end of most lines).
+fn subtitles_follow(seeking: Option<(Duration, Instant)>, reported: Duration) -> bool {
+    match seeking {
+        Some((target, _)) => reported + KEYFRAME_SLACK >= target && reported <= target + SEEK_NEAR,
+        None => true,
+    }
 }
 
 /// Where the bar shows the picture: the target of a seek not yet taken in (`seeking`), until the player reports a
@@ -2078,6 +2093,18 @@ mod tests {
         assert!(page.menu.is_none(), "a click on the picture closes the menu");
         assert_eq!(page.subtitle_scale, 1.0, "and the size goes back as it was");
         assert_eq!(env.state.settings.subtitle_size, "normal");
+    }
+
+    #[test]
+    fn after_a_seek_the_subtitles_follow_the_picture_from_its_keyframe() {
+        let target = Duration::from_secs(812);
+        let seeking = Some((target, Instant::now()));
+        // the picture starts on the keyframe 3.6 s before: before, nothing showed until the bar's 3 s hold ran out
+        assert!(subtitles_follow(seeking, Duration::from_millis(808_400)));
+        assert!(subtitles_follow(seeking, target));
+        assert!(!subtitles_follow(seeking, Duration::from_secs(700)), "where it was before the seek: not yet");
+        assert!(!subtitles_follow(seeking, Duration::from_secs(900)));
+        assert!(subtitles_follow(None, Duration::from_secs(700)));
     }
 
     #[test]
