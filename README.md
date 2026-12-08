@@ -1,3 +1,7 @@
+<p align="center">
+This is a fork of <a href="https://github.com/powky/crunchyroll-native-rust/releases/latest"><b>crunchyroll-native-rust</b></a> modified to work correctly on later WebOS devices, with proper configurable SoftSubs, and the LG Magic Remote pointer for navigation. Various bugfixes and general improvements also included (R.I.P hard-coded Spanish UI).
+</p>
+
 <p align="center"><img src="docs/icon.png" width="112" alt="Crunchy icon"></p>
 
 <h1 align="center">Crunchy for webOS</h1>
@@ -6,10 +10,6 @@
 An unofficial, <b>native</b> Crunchyroll client for LG webOS TVs, written in Rust.<br>
 No browser engine, no web view, no JavaScript: the UI is drawn with OpenGL ES 2 straight on a Wayland surface,
 and video plays through the TV's own Widevine CDM and media pipeline.
-</p>
-
-<p align="center">
-This is a fork of <a href="https://github.com/powky/crunchyroll-native-rust/releases/latest"><b>crunchyroll-native-rust</b></a> modified to work correctly on later WebOS devices, with proper configurable SoftSubs, and the LG Magic Remote pointer for navigation. Various bugfixes and general improvements also included (R.I.P hard-coded Spanish UI).
 </p>
 
 <p align="center">
