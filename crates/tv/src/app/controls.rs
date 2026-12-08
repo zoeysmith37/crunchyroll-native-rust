@@ -8,6 +8,7 @@ use crate::platform::Key;
 
 use super::i18n::{Text, t};
 use super::keyboard::{self, Keyboard, Outcome};
+use super::pointer::{self, Spot};
 use super::theme::*;
 use super::ui::{Look, Ui};
 
@@ -29,6 +30,13 @@ pub enum DropNav {
 }
 
 const DROP_H: f32 = 60.0;
+
+/// The pointer's areas for the controls: a dropdown (`row` says which), one of its open list's options, the search
+/// field, a pill.
+pub const DROPDOWN_AREA: u8 = 21;
+pub const OPTION_AREA: u8 = 22;
+pub const FIELD_AREA: u8 = 20;
+pub const PILL_AREA: u8 = 23;
 
 impl Dropdown {
     pub fn new(options: Vec<Text>, selected: usize, width: f32) -> Dropdown {
@@ -60,8 +68,17 @@ impl Dropdown {
         DropNav::Used
     }
 
-    pub fn draw(&self, ui: &mut Ui, x: f32, y: f32, focused: bool) {
+    /// The pointer is on one of the open list's options.
+    pub fn hover(&mut self, index: usize) {
+        if self.open.is_some() && index < self.options.len() {
+            self.open = Some(index);
+        }
+    }
+
+    /// `which`: the dropdown's `row` in the pointer's spots.
+    pub fn draw(&self, ui: &mut Ui, x: f32, y: f32, focused: bool, which: usize) {
         let r = Rect::new(x, y, self.width, DROP_H);
+        ui.hit(r, Spot::new(DROPDOWN_AREA, which, 0));
         let (fill, ink) = if focused && self.open.is_none() { (TEXT, BG) } else { (Color::rgb(0x2c2c31), TEXT) };
         ui.gfx.rect(r, DROP_H / 2.0, fill);
         if focused && self.open.is_some() {
@@ -75,14 +92,16 @@ impl Dropdown {
     }
 
     /// The open list, drawn last so it covers what's under it.
-    pub fn draw_list(&self, ui: &mut Ui, x: f32, y: f32) {
+    pub fn draw_list(&self, ui: &mut Ui, x: f32, y: f32, which: usize) {
         let Some(focus) = self.open else { return };
         let row_h = 60.0;
         let panel = Rect::new(x, y + DROP_H + 10.0, self.width.max(300.0), 24.0 + self.options.len() as f32 * row_h);
+        ui.hit_as(panel, Spot::new(OPTION_AREA, which, usize::MAX), pointer::Act::Nothing);
         ui.gfx.rect(panel.inset(-1.0), 25.0, Color(1.0, 1.0, 1.0, 0.10));
         ui.gfx.rect(panel, 24.0, Color(0.141, 0.141, 0.165, 0.98));
         for (index, option) in self.options.iter().enumerate() {
             let r = Rect::new(panel.x + 12.0, panel.y + 12.0 + index as f32 * row_h, panel.w - 24.0, row_h - 4.0);
+            ui.hit(r, Spot::new(OPTION_AREA, which, index));
             let focused = index == focus;
             if focused {
                 ui.gfx.rect(r, 14.0, TEXT);
@@ -177,6 +196,7 @@ impl SearchField {
 
     pub fn draw(&self, ui: &mut Ui, x: f32, y: f32, focused: bool) {
         let r = Rect::new(x, y, self.width, FIELD_H);
+        ui.hit(r, Spot::new(FIELD_AREA, 0, 0));
         let active = focused || self.keyboard.is_some();
         if active {
             ui.gfx.rect(r.inset(-3.0), FIELD_H / 2.0 + 3.0, TEXT);
@@ -199,7 +219,14 @@ impl SearchField {
     pub fn draw_keyboard(&self, ui: &mut Ui) {
         if let Some(keyboard) = &self.keyboard {
             let w = Keyboard::width();
-            keyboard.draw(ui.gfx, (1920.0 - w) / 2.0, 1080.0 - keyboard::HEIGHT - 24.0, true);
+            keyboard.draw_in(ui, (1920.0 - w) / 2.0, 1080.0 - keyboard::HEIGHT - 24.0);
+        }
+    }
+
+    /// The pointer is on a key of the open keyboard.
+    pub fn hover(&mut self, spot: Spot) {
+        if let Some(keyboard) = self.keyboard.as_mut() {
+            keyboard.hover(spot);
         }
     }
 }
@@ -238,7 +265,7 @@ impl PillRow {
                 target = end - w + 64.0;
             }
             target = target.clamp(0.0, (total - w).max(0.0));
-            self.scroll = approach(self.scroll, target, ui.dt, 14.0);
+            self.scroll = approach(self.scroll, pointer::follow(self.scroll, target), ui.dt, 14.0);
         }
         ui.gfx.clip(Some(Rect::new(x, y - 8.0, w, h + 16.0)));
         for (index, label) in labels.iter().enumerate() {
@@ -246,7 +273,8 @@ impl PillRow {
             if px > x + w || px + 400.0 < x {
                 continue;
             }
-            ui.pill_plain(px, y, h, label, None, 22.0, Look::new(focused && index == self.focus, index == self.selected));
+            let pw = ui.pill_plain(px, y, h, label, None, 22.0, Look::new(focused && index == self.focus, index == self.selected));
+            ui.hit(Rect::new(px, y, pw, h), Spot::new(PILL_AREA, 0, index));
         }
         ui.gfx.clip(None);
         if self.scroll > 1.0 {
@@ -255,5 +283,10 @@ impl PillRow {
         if total - self.scroll > w + 1.0 {
             ui.gfx.gradient(Rect::new(x + w - 64.0, y - 8.0, 64.0, h + 16.0), BG.alpha(0.0), BG, false);
         }
+    }
+
+    /// The pointer is on a pill.
+    pub fn hover(&mut self, index: usize) {
+        self.focus = index.min(self.labels.len().saturating_sub(1));
     }
 }

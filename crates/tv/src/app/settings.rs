@@ -13,6 +13,7 @@ use crate::platform::Key;
 use super::alert::{Alert, AlertAction};
 use super::i18n::{self, Lang, Text, t, tr};
 use super::languages::language_name;
+use super::pointer::{self, Spot};
 use super::theme::*;
 use super::topbar::Tab;
 use super::ui::Ui;
@@ -23,15 +24,19 @@ use super::{Env, Nav, Page, State};
 #[serde(default)]
 pub struct Settings {
     #[serde(skip)]
-    path: PathBuf,
-    /// adaptive, 2160p, 1080p, 720p, 480p, 360p, 240p (for the player)
+    pub(crate) path: PathBuf,
+    /// adaptive (follows the network, up to 1080p: Crunchyroll has nothing taller), 1080p, 720p, 480p, 360p, 240p
     pub video_quality: String,
-    /// hardsub or softsub (for the player)
+    /// softsub (drawn by the app where its font has the language, else burned in) or hardsub (always burned in)
     pub subtitles: String,
     /// seek thumbnails (for the player)
     pub previews: bool,
     /// seconds "Saltar intro" (and the like) shows on its own; after them, it shows with the controls
     pub skip_for: u32,
+    /// drawn subtitles' size: small, normal, large, huge
+    pub subtitle_size: String,
+    /// drawn subtitles shown this many milliseconds later (earlier when negative)
+    pub subtitle_delay_ms: i32,
     /// the player's controls drawn smaller
     pub small_controls: bool,
     /// detailed log lines in crunchy.log (also `CRUNCHY_DEBUG=1`)
@@ -47,8 +52,12 @@ pub struct Settings {
     pub ui_resolution: String,
     /// the profile chosen last, focused first in the picker
     pub last_profile: Option<String>,
+    /// at launch, straight to the profile chosen last instead of the profile picker
+    pub open_last_profile: bool,
     /// the interface's language: "auto" (the TV's), or en, es, pt, fr, de or it
     pub ui_language: String,
+    /// which of the one-time changes to saved settings ([`Settings::migrate`]) were made
+    pub version: u32,
 }
 
 impl Default for Settings {
@@ -56,9 +65,11 @@ impl Default for Settings {
         Settings {
             path: PathBuf::new(),
             video_quality: "adaptive".into(),
-            subtitles: "hardsub".into(),
+            subtitles: "softsub".into(),
             previews: true,
             skip_for: 10,
+            subtitle_size: "normal".into(),
+            subtitle_delay_ms: 0,
             small_controls: false,
             debug_log: false,
             continue_first: false,
@@ -67,10 +78,15 @@ impl Default for Settings {
             hidden_tabs: Vec::new(),
             ui_resolution: "1080p".into(),
             last_profile: None,
+            open_last_profile: false,
             ui_language: "auto".into(),
+            version: 0,
         }
     }
 }
+
+/// The settings' current version: see [`Settings::migrate`].
+const VERSION: u32 = 1;
 
 impl Settings {
     pub fn load(dir: &Path) -> Settings {
@@ -78,7 +94,21 @@ impl Settings {
         let mut settings: Settings =
             std::fs::read(&path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
         settings.path = path;
+        settings.migrate();
         settings
+    }
+
+    /// One-time changes to saved settings. 1: subtitles drawn by the app (the setting existed, but nothing read it:
+    /// every choice played burned-in ones, so it's set to the new default), and 4K, never played (Crunchyroll's
+    /// streams stop at 1080p), is 1080p.
+    fn migrate(&mut self) {
+        if self.version < 1 {
+            self.subtitles = "softsub".into();
+            if self.video_quality == "2160p" {
+                self.video_quality = "1080p".into();
+            }
+        }
+        self.version = VERSION;
     }
 
     pub fn save(&self) {
@@ -111,6 +141,8 @@ enum Row {
     Subtitles,
     Previews,
     SkipFor,
+    SubtitleSize,
+    SubtitleTiming,
     ControlsSize,
     DebugLog,
     FirstRow,
@@ -122,6 +154,7 @@ enum Row {
     ContentLanguage,
     AudioLanguage,
     SubtitleLanguage,
+    OpenLastProfile,
     SignOut,
 }
 
@@ -132,6 +165,8 @@ impl Row {
             Row::Subtitles => t("Subtitles"),
             Row::Previews => t("Previews"),
             Row::SkipFor => t("Show “Skip intro”"),
+            Row::SubtitleSize => t("Subtitle size"),
+            Row::SubtitleTiming => t("Subtitle timing"),
             Row::ControlsSize => t("Controls size"),
             Row::DebugLog => t("Detailed log"),
             Row::FirstRow => t("First row"),
@@ -143,6 +178,7 @@ impl Row {
             Row::ContentLanguage => t("Titles and synopses"),
             Row::AudioLanguage => t("Preferred audio"),
             Row::SubtitleLanguage => t("Preferred subtitles"),
+            Row::OpenLastProfile => t("Open my last profile"),
             Row::SignOut => t("Sign Out"),
         }
     }
@@ -153,6 +189,8 @@ impl Row {
             Row::Subtitles | Row::SubtitleLanguage => Icon::Bubble,
             Row::Previews => Icon::Photo,
             Row::SkipFor => Icon::Skip,
+            Row::SubtitleSize => Icon::TextSize,
+            Row::SubtitleTiming => Icon::Clock,
             Row::ControlsSize => Icon::TextSize,
             Row::DebugLog => Icon::Info,
             Row::FirstRow => Icon::Rows,
@@ -166,9 +204,54 @@ impl Row {
             Row::UiLanguage => Icon::Tv,
             Row::ContentLanguage => Icon::TextSize,
             Row::AudioLanguage => Icon::Speaker,
+            Row::OpenLastProfile => Icon::User,
             Row::SignOut => Icon::Logout,
         }
     }
+}
+
+/// Subtitle timing's steps, in milliseconds: earlier (negative) or later.
+const SUBTITLE_DELAYS: [i32; 13] = [-1000, -750, -500, -300, -200, -100, 0, 100, 200, 300, 500, 750, 1000];
+
+/// "0.25 s later", with the interface's decimal separator.
+fn delay_label(ms: i32) -> String {
+    if ms == 0 {
+        return t("In sync").into();
+    }
+    let seconds = format!("{:.2}", ms.unsigned_abs() as f32 / 1000.0);
+    let seconds = seconds.trim_end_matches('0').trim_end_matches('.').to_string();
+    let seconds = if i18n::lang() == Lang::En { seconds } else { seconds.replace('.', ",") };
+    if ms < 0 { tr!("{} s earlier", seconds) } else { tr!("{} s later", seconds) }
+}
+
+impl Settings {
+    /// How much bigger than normal drawn subtitles are.
+    pub fn subtitle_scale(&self) -> f32 {
+        subtitle_scale_of(&self.subtitle_size)
+    }
+}
+
+/// How much bigger than normal a subtitle size is.
+pub fn subtitle_scale_of(size: &str) -> f32 {
+    match size {
+        "small" => 0.8,
+        "large" => 1.25,
+        "huge" => 1.5,
+        _ => 1.0,
+    }
+}
+
+/// Subtitle size's choices (as stored, as named), here and in the player's menu.
+pub fn subtitle_sizes() -> Vec<(String, String)> {
+    [("small", t("Small")), ("normal", t("Normal")), ("large", t("Large")), ("huge", t("Extra large"))]
+        .iter()
+        .map(|(value, label)| (value.to_string(), label.to_string()))
+        .collect()
+}
+
+/// Subtitle timing's choices, here and in the player's menu.
+pub fn subtitle_delays() -> Vec<(String, String)> {
+    SUBTITLE_DELAYS.iter().map(|ms| (ms.to_string(), delay_label(*ms))).collect()
 }
 
 const CONTENT_LANGUAGES: [&str; 11] =
@@ -176,7 +259,10 @@ const CONTENT_LANGUAGES: [&str; 11] =
 
 fn sections() -> Vec<(&'static str, Vec<Row>)> {
     vec![
-        (t("PLAYBACK"), vec![Row::Quality, Row::Subtitles, Row::Previews, Row::SkipFor, Row::ControlsSize]),
+        (
+            t("PLAYBACK"),
+            vec![Row::Quality, Row::Subtitles, Row::SubtitleSize, Row::SubtitleTiming, Row::Previews, Row::SkipFor, Row::ControlsSize],
+        ),
         (t("HOME"), vec![Row::FirstRow, Row::Interface, Row::Clock]),
         (t("DISPLAY"), vec![Row::Resolution]),
         (
@@ -185,7 +271,7 @@ fn sections() -> Vec<(&'static str, Vec<Row>)> {
         ),
         (t("LANGUAGE"), vec![Row::UiLanguage, Row::ContentLanguage, Row::AudioLanguage, Row::SubtitleLanguage]),
         (t("ADVANCED"), vec![Row::DebugLog]),
-        (t("ACCOUNT"), vec![Row::SignOut]),
+        (t("ACCOUNT"), vec![Row::OpenLastProfile, Row::SignOut]),
     ]
 }
 
@@ -195,7 +281,6 @@ fn options(row: Row, state: &State) -> Vec<(String, String)> {
     match row {
         Row::Quality => pairs(&[
             ("adaptive", t("Automatic")),
-            ("2160p", "4K (2160p)"),
             ("1080p", "Full HD (1080p)"),
             ("720p", "HD (720p)"),
             ("480p", "SD (480p)"),
@@ -205,10 +290,13 @@ fn options(row: Row, state: &State) -> Vec<(String, String)> {
         Row::Subtitles => pairs(&[("hardsub", t("Burned into the video (Hardsub)")), ("softsub", t("Drawn by the app (Softsub)"))]),
         Row::Previews => pairs(&[("yes", t("Yes")), ("no", t("No"))]),
         Row::SkipFor => [5, 10, 15, 30].iter().map(|seconds| (seconds.to_string(), tr!("{} seconds", seconds))).collect(),
+        Row::SubtitleSize => subtitle_sizes(),
+        Row::SubtitleTiming => subtitle_delays(),
         Row::FirstRow => pairs(&[("suggestions", t("Suggestions")), ("continue", t("Continue watching"))]),
         Row::Interface => pairs(&[("full", t("Full")), ("lite", t("Lite"))]),
         Row::ControlsSize => pairs(&[("normal", t("Normal")), ("small", t("Small"))]),
         Row::DebugLog => pairs(&[("no", t("No")), ("yes", t("Yes"))]),
+        Row::OpenLastProfile => pairs(&[("no", t("No")), ("yes", t("Yes"))]),
         Row::Clock => pairs(&[("24", t("24-hour")), ("12", t("12-hour (AM / PM)"))]),
         Row::Resolution => pairs(&[("1080p", t("1080p (recommended)")), ("1440p", "1440p"), ("2160p", "4K (2160p)")]),
         Row::TabShown(_) => pairs(&[("show", t("Show")), ("hide", t("Hide"))]),
@@ -244,8 +332,11 @@ fn value(row: Row, state: &State) -> Option<String> {
         Row::Subtitles => s.subtitles.clone(),
         Row::Previews => if s.previews { "yes" } else { "no" }.into(),
         Row::SkipFor => s.skip_for.to_string(),
+        Row::SubtitleSize => s.subtitle_size.clone(),
+        Row::SubtitleTiming => s.subtitle_delay_ms.to_string(),
         Row::ControlsSize => if s.small_controls { "small" } else { "normal" }.into(),
         Row::DebugLog => if s.debug_log { "yes" } else { "no" }.into(),
+        Row::OpenLastProfile => if s.open_last_profile { "yes" } else { "no" }.into(),
         Row::FirstRow => if s.continue_first { "continue" } else { "suggestions" }.into(),
         Row::Interface => if s.lite { "lite" } else { "full" }.into(),
         Row::Clock => if s.clock_24h { "24" } else { "12" }.into(),
@@ -300,8 +391,11 @@ impl SettingsPage {
             Row::Subtitles => s.subtitles = chosen.into(),
             Row::Previews => s.previews = chosen == "yes",
             Row::SkipFor => s.skip_for = chosen.parse().unwrap_or(10),
+            Row::SubtitleSize => s.subtitle_size = chosen.into(),
+            Row::SubtitleTiming => s.subtitle_delay_ms = chosen.parse().unwrap_or(0),
             Row::ControlsSize => s.small_controls = chosen == "small",
             Row::DebugLog => s.debug_log = chosen == "yes",
+            Row::OpenLastProfile => s.open_last_profile = chosen == "yes",
             Row::FirstRow => s.continue_first = chosen == "continue",
             Row::Interface => s.lite = chosen == "lite",
             Row::Clock => s.clock_24h = chosen == "24",
@@ -350,6 +444,20 @@ impl Page for SettingsPage {
     }
 
     fn event(&mut self, _event: &Event, _env: &mut Env) {}
+
+    /// The pointer: a setting (area 0) or one of the open setting's options (area 1).
+    fn hover(&mut self, spot: Spot) {
+        match (&mut self.open, spot.area) {
+            (Some((_, focus, _)), 1) => *focus = spot.index,
+            (None, 0) => self.focus = spot.index,
+            _ => {}
+        }
+    }
+
+    fn click(&mut self, spot: Spot, _at: (f32, f32), env: &mut Env) -> Option<Nav> {
+        // a click beside the open options closes them
+        (self.open.is_some() && spot.area != 1).then(|| self.key(Key::Back, env))
+    }
 
     fn key(&mut self, key: Key, env: &mut Env) -> Nav {
         if let Some((row, focus, _)) = self.open.as_mut() {
@@ -419,13 +527,14 @@ impl Page for SettingsPage {
             let list = options(*row, state);
             let current = value(*row, state);
             let target = (*focus as f32 * (ROW_H + ROW_GAP) + SECTION_TITLE - (list_bottom - list_top) / 2.0).max(0.0);
-            *scroll = approach(*scroll, target, ui.dt, 14.0);
+            *scroll = approach(*scroll, pointer::follow(*scroll, target), ui.dt, 14.0);
             let mut y = list_top - *scroll;
             section_title(ui, &row.label().to_uppercase(), y);
             y += SECTION_TITLE;
             for (index, (v, label)) in list.iter().enumerate() {
                 let look = focused && index == *focus;
                 let r = row_rect(y, look);
+                ui.hit(row_rect(y, false), Spot::new(1, 0, index));
                 draw_row_box(ui, r, look);
                 let ink = if look { BG } else { TEXT };
                 ui.gfx.text(Font::Regular, 25.0, r.x + 26.0, r.y + 23.0, label, ink, Some(r.w - 100.0));
@@ -451,7 +560,7 @@ impl Page for SettingsPage {
                 y += SECTION_GAP;
             }
             let target = (focus_y - (list_bottom - list_top) / 2.0 + ROW_H).clamp(0.0, (y - list_bottom).max(0.0));
-            self.scroll = approach(self.scroll, target, ui.dt, 14.0);
+            self.scroll = approach(self.scroll, pointer::follow(self.scroll, target), ui.dt, 14.0);
             let mut y = list_top - self.scroll;
             let mut index = 0;
             for (title, rows) in sections() {
@@ -460,6 +569,7 @@ impl Page for SettingsPage {
                 for row in rows {
                     let look = focused && index == self.focus;
                     let r = row_rect(y, look);
+                    ui.hit(row_rect(y, false), Spot::new(0, 0, index));
                     draw_row_box(ui, r, look);
                     let ink = if look { BG } else { TEXT };
                     let soft = if look { Color(0.043, 0.043, 0.055, 0.62) } else { MUTED };
@@ -508,6 +618,36 @@ fn draw_row_box(ui: &mut Ui, r: Rect, focused: bool) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn subtitle_size_and_timing_have_sensible_choices() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.subtitle_scale(), 1.0);
+        settings.subtitle_size = "huge".into();
+        assert_eq!(settings.subtitle_scale(), 1.5);
+        settings.subtitle_size = "nonsense".into();
+        assert_eq!(settings.subtitle_scale(), 1.0, "an unknown size is normal");
+        assert!(super::SUBTITLE_DELAYS.contains(&0));
+        assert_eq!(super::delay_label(0), crate::app::i18n::t("In sync"));
+        let later = super::delay_label(250);
+        assert!(later.contains("25"), "{later}");
+    }
+
+    #[test]
+    fn old_settings_get_drawn_subtitles_and_lose_4k_once() {
+        let dir = std::env::temp_dir().join(format!("crunchy-settings-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(dir.join("settings.json"), r#"{"video_quality":"2160p","subtitles":"hardsub"}"#).unwrap();
+        let mut settings = Settings::load(&dir);
+        assert_eq!(settings.subtitles, "softsub", "the dead setting starts on the new default");
+        assert_eq!(settings.video_quality, "1080p");
+        assert_eq!(settings.version, super::VERSION);
+        // chosen afterwards, it stays
+        settings.subtitles = "hardsub".into();
+        settings.save();
+        assert_eq!(Settings::load(&dir).subtitles, "hardsub");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::Settings;
 
     #[test]

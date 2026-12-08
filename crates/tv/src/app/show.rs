@@ -13,17 +13,26 @@ use serde_json::json;
 use crate::gfx::{Color, Font, Icon, Rect};
 use crate::platform::Key;
 
-use super::controls::{DropNav, Dropdown};
+use super::controls::{DROPDOWN_AREA, DropNav, Dropdown, OPTION_AREA};
 use super::feed::{DETAIL_DIM_SHADE, DETAIL_SHADE};
 use super::i18n::{Text, t, tr};
+use super::pointer::{self, Spot};
 use super::theme::*;
-use super::ui::{Backdrop, HeroSize, HeroView, Look, Ui, row_scroll};
+use super::ui::{Backdrop, HeroSize, HeroView, Look, Ui, row_arrow_spots, row_scroll};
 use super::worker::{Command, Event, Query};
 use super::{Env, Nav, Page, State};
 
 pub const NO_PLAYER: Text = Text::Key("Playback is coming in a future version.");
 
 static NEXT_KEY: AtomicU64 = AtomicU64::new(1 << 40);
+
+/// The pointer's areas: an action (by its place in the row), a season tab, a tool (mark, sort), an episode, a
+/// card of Similar or Música.
+const ACTION_AREA: u8 = 50;
+const SEASON_AREA: u8 = 51;
+const TOOL_AREA: u8 = 52;
+const EPISODE_AREA: u8 = 53;
+const EXTRA_AREA: u8 = 54;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Action {
@@ -102,6 +111,9 @@ pub struct ShowPage {
     tool: usize,
     episodes: HashMap<String, Vec<Card>>,
     requested: HashSet<String>,
+    /// a list that couldn't be had: its id, how many times in a row, and when it's asked again (if it's still the
+    /// one shown)
+    list_retry: Option<(String, u32, std::time::Instant)>,
     newest_first: bool,
     episode_focus: usize,
     episode_scroll: f32,
@@ -142,6 +154,7 @@ impl ShowPage {
             tool: 0,
             episodes: HashMap::new(),
             requested: HashSet::new(),
+            list_retry: None,
             newest_first: false,
             episode_focus: 0,
             episode_scroll: 0.0,
@@ -183,6 +196,17 @@ impl ShowPage {
     /// What "play" starts: the show's next episode (with its progress), else the first one listed.
     fn to_play(&self) -> Option<Card> {
         self.show.as_ref().and_then(|show| show.up_next.clone()).or_else(|| self.episodes()?.first().cloned())
+    }
+
+    /// A list that failed: asked again once it's due, if it's still the one shown.
+    fn retry_list(&mut self, worker: &super::worker::Worker, now: std::time::Instant) {
+        if let Some((id, _, at)) = &self.list_retry
+            && now >= *at
+            && self.list_id().as_ref() == Some(id)
+            && !self.requested.contains(id)
+        {
+            self.request_list(worker);
+        }
     }
 
     fn request_list(&mut self, env_worker: &super::worker::Worker) {
@@ -369,7 +393,25 @@ impl Page for ShowPage {
                 self.request_list(env.worker);
             }
             Event::ShowFailed(id) if *id == self.id => self.failed = true,
+            Event::EpisodesFailed(id) if self.requested.contains(id) => {
+                if self.list_id().as_ref() == Some(id) {
+                    self.marking = false;
+                }
+                // a list already shown stays (marking it watched failed); one never had is asked again later
+                if !self.episodes.contains_key(id) {
+                    self.requested.remove(id);
+                    let failures = match &self.list_retry {
+                        Some((held, failures, _)) if held == id => failures + 1,
+                        _ => 1,
+                    };
+                    let at = std::time::Instant::now() + super::feed::retry_delay(failures);
+                    self.list_retry = Some((id.clone(), failures, at));
+                }
+            }
             Event::Episodes(id, cards) if self.requested.contains(id) => {
+                if self.list_retry.as_ref().is_some_and(|(held, ..)| held == id) {
+                    self.list_retry = None;
+                }
                 self.episodes.insert(id.clone(), cards.clone());
                 if self.list_id().as_ref() == Some(id) {
                     self.marking = false;
@@ -400,6 +442,59 @@ impl Page for ShowPage {
             Event::MarkedWatched(id) if Some(id) == self.list_id().as_ref() => self.marking = false,
             _ => {}
         }
+    }
+
+    fn hover(&mut self, spot: Spot) {
+        if let Some(view) = self.audio_view.as_mut() {
+            let open = view.subtitles.open.is_some() || view.audio.open.is_some();
+            match spot.area {
+                OPTION_AREA if open => {
+                    let dropdown = if spot.row == 0 { &mut view.subtitles } else { &mut view.audio };
+                    dropdown.hover(spot.index);
+                }
+                DROPDOWN_AREA if !open => view.field = spot.row.min(1),
+                _ => {}
+            }
+            return;
+        }
+        if self.failed {
+            return;
+        }
+        self.placed = true;
+        match spot.area {
+            ACTION_AREA => {
+                self.zone = Zone::Actions;
+                self.action = spot.index;
+            }
+            // a season opens on a click (not on resting there, as with the arrows: the pointer passes over tabs)
+            SEASON_AREA => {
+                self.zone = Zone::Seasons;
+                self.season_focus = spot.index;
+                self.season_rest = None;
+            }
+            TOOL_AREA => {
+                self.zone = Zone::Tools;
+                self.tool = spot.index.min(1);
+            }
+            EPISODE_AREA => {
+                self.zone = Zone::Episodes;
+                self.episode_focus = spot.index;
+            }
+            EXTRA_AREA => {
+                if let Some(extra) = self.extra.as_mut() {
+                    self.zone = Zone::Extra;
+                    extra.focus = spot.index;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn click(&mut self, spot: Spot, _at: (f32, f32), env: &mut Env) -> Option<Nav> {
+        // a click away from an open list closes it
+        let view = self.audio_view.as_ref()?;
+        let open = view.subtitles.open.is_some() || view.audio.open.is_some();
+        (open && spot.area != OPTION_AREA).then(|| self.key_audio(Key::Back, env))
     }
 
     fn key(&mut self, key: Key, env: &mut Env) -> Nav {
@@ -538,6 +633,7 @@ impl Page for ShowPage {
             (warm, Some(id)) => *warm = Some((id, Instant::now(), false)),
             (warm, None) => *warm = None,
         }
+        self.retry_list(ui.worker, std::time::Instant::now());
         // back from the player: what's next and how far each episode was watched come again
         match self.watched {
             None => self.watched = Some(state.watched),
@@ -620,13 +716,13 @@ impl Page for ShowPage {
             for (index, (label, dropdown)) in [(t("SUBTITLES"), &view.subtitles), (t("AUDIO"), &view.audio)].into_iter().enumerate() {
                 field_title(ui, label, PAD + 6.0, y);
                 y += 36.0;
-                dropdown.draw(ui, PAD, y, focused && view.field == index);
+                dropdown.draw(ui, PAD, y, focused && view.field == index, index);
                 at.push(y);
                 y += 60.0 + 22.0;
             }
             // the open list over everything
-            view.subtitles.draw_list(ui, PAD, at[0]);
-            view.audio.draw_list(ui, PAD, at[1]);
+            view.subtitles.draw_list(ui, PAD, at[0], 0);
+            view.audio.draw_list(ui, PAD, at[1], 1);
             return;
         }
 
@@ -671,13 +767,16 @@ impl ShowPage {
             match action {
                 Action::Play => {
                     let label = self.play_label();
-                    x += glass_pill(ui, x, y, &label, look) + 16.0;
+                    let w = glass_pill(ui, x, y, &label, look);
+                    ui.hit(Rect::new(x, y, w, 64.0), Spot::new(ACTION_AREA, 0, index));
+                    x += w + 16.0;
                 }
                 Action::Star(stars) => {
                     if *stars == 1 {
                         x += 8.0;
                     }
                     let filled = show.my_rating.is_some_and(|r| *stars <= r);
+                    ui.hit(Rect::new(x - 3.0, y + 5.0, 54.0, 54.0), Spot::new(ACTION_AREA, 0, index));
                     let cx = x + 24.0;
                     let cy = y + 32.0;
                     if look.focused {
@@ -711,6 +810,7 @@ impl ShowPage {
                         _ => false,
                     };
                     glass_circle(ui, x + 32.0, y + 32.0, icon, Look::new(look.focused, selected));
+                    ui.hit(Rect::new(x, y, 64.0, 64.0), Spot::new(ACTION_AREA, 0, index));
                     x += 64.0 + 16.0;
                 }
             }
@@ -750,8 +850,12 @@ impl ShowPage {
                             continue;
                         }
                         let focus = focused && self.zone == Zone::Extra && index == extra.focus;
+                        ui.hit(Rect::new(x, cards_y, CARD_W, CARD_H + 84.0), Spot::new(EXTRA_AREA, 0, index));
                         ui.card(card, Rect::new(x, cards_y, CARD_W, CARD_H), focus, 1.0);
                     }
+                    let (left, right) = row_arrow_spots(cards.len(), extra.scroll, CARD_STEP, 4, 3);
+                    let spot = |index| Spot::new(EXTRA_AREA, 0, index);
+                    ui.row_arrows(cards_y + CARD_H / 2.0, left.map(spot), right.map(spot));
                 }
             }
             return;
@@ -788,8 +892,12 @@ impl ShowPage {
                         continue;
                     }
                     let focus = focused && self.zone == Zone::Episodes && index == self.episode_focus;
+                    ui.hit(Rect::new(x, cards_y, EP_W, EP_H + 110.0), Spot::new(EPISODE_AREA, 0, index));
                     ui.episode(card, Rect::new(x, cards_y, EP_W, EP_H), focus, 1.0);
                 }
+                let (left, right) = row_arrow_spots(list.len(), self.episode_scroll, EP_STEP, 4, 2);
+                let spot = |index| Spot::new(EPISODE_AREA, 0, index);
+                ui.row_arrows(cards_y + EP_H / 2.0, left.map(spot), right.map(spot));
                 for card in list.iter().skip((self.episode_scroll / EP_STEP) as usize + 4).take(2) {
                     if let Some(url) = &card.image {
                         ui.images.prefetch(ui.worker, url, super::ui::CARD_PICTURE);
@@ -821,6 +929,8 @@ impl ShowPage {
             ui.pill_plain(tools_x, y, 48.0, mark_label, Some(Icon::Check), 22.0, mark_look);
         }
         ui.pill_plain(tools_x + mark_w + 6.0, y, 48.0, sort_label, Some(Icon::Sort), 22.0, Look::new(in_tools && self.tool == 1, false));
+        ui.hit(Rect::new(tools_x, y, mark_w, 48.0), Spot::new(TOOL_AREA, 0, 0));
+        ui.hit(Rect::new(tools_x + mark_w + 6.0, y, sort_w, 48.0), Spot::new(TOOL_AREA, 0, 1));
 
         // season tabs, sliding to keep the focused one in view
         let strip_w = tools_x - 24.0 - PAD;
@@ -843,7 +953,8 @@ impl ShowPage {
             if end - target > strip_w - 64.0 {
                 target = end - strip_w + 64.0;
             }
-            self.tabs_scroll = approach(self.tabs_scroll, target.clamp(0.0, (total - strip_w).max(0.0)), ui.dt, 14.0);
+            let target = target.clamp(0.0, (total - strip_w).max(0.0));
+            self.tabs_scroll = approach(self.tabs_scroll, pointer::follow(self.tabs_scroll, target), ui.dt, 14.0);
         }
         ui.gfx.clip(Some(Rect::new(PAD, y - 6.0, strip_w, 60.0)));
         for (index, label) in labels.iter().enumerate() {
@@ -860,6 +971,7 @@ impl ShowPage {
             if let Some(fill) = fill {
                 ui.gfx.rect(Rect::new(x, y, w, 48.0), 24.0, fill);
             }
+            ui.hit(Rect::new(x, y, w, 48.0), Spot::new(SEASON_AREA, 0, index));
             ui.gfx.text(Font::SemiBold, 22.0, x + 22.0, y + 10.0, label, ink, Some(w - 44.0));
         }
         ui.gfx.clip(None);
@@ -902,4 +1014,32 @@ fn glass_circle(ui: &mut Ui, cx: f32, cy: f32, icon: Icon, look: Look) {
         TEXT
     };
     ui.gfx.icon_centered(icon, cx, cy, 26.0, ink);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::testing::{sent, state};
+    use crate::app::worker::Worker;
+
+    #[test]
+    fn a_list_that_failed_is_asked_for_again_later() {
+        let (worker, mut commands, _events) = Worker::detached();
+        let mut state = state();
+        let card = Card { id: "M".into(), kind: Kind::MovieListing, ..Default::default() };
+        let mut page = ShowPage::new("M".into(), Kind::MovieListing, card, None);
+        page.shown(&mut Env { worker: &worker, state: &mut state });
+        assert!(sent(&mut commands).iter().any(|command| matches!(command, Command::Episodes(id, _) if id == "M")));
+        page.event(&Event::EpisodesFailed("M".into()), &mut Env { worker: &worker, state: &mut state });
+        let now = Instant::now();
+        page.retry_list(&worker, now);
+        assert!(sent(&mut commands).is_empty(), "not straight away");
+        // before: "M" stayed asked for, so nothing ever asked again and the list spun for good
+        page.retry_list(&worker, now + Duration::from_secs(3600));
+        assert!(matches!(&sent(&mut commands)[..], [Command::Episodes(id, _)] if id == "M"));
+        page.retry_list(&worker, now + Duration::from_secs(7200));
+        assert!(sent(&mut commands).is_empty(), "asked once, then it waits for the answer");
+        page.event(&Event::Episodes("M".into(), vec![]), &mut Env { worker: &worker, state: &mut state });
+        assert!(page.list_retry.is_none());
+    }
 }

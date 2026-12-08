@@ -51,6 +51,17 @@ impl Rect {
         Rect::new(self.x + by, self.y + by, self.w - 2.0 * by, self.h - 2.0 * by)
     }
 
+    pub fn contains(self, x: f32, y: f32) -> bool {
+        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+    }
+
+    /// The part of `self` inside `other` (`None` when they don't overlap).
+    pub fn intersect(self, other: Rect) -> Option<Rect> {
+        let (x0, y0) = (self.x.max(other.x), self.y.max(other.y));
+        let (x1, y1) = ((self.x + self.w).min(other.x + other.w), (self.y + self.h).min(other.y + other.h));
+        (x1 > x0 && y1 > y0).then(|| Rect::new(x0, y0, x1 - x0, y1 - y0))
+    }
+
     /// Grown around its centre by a factor (focus lift).
     pub fn scaled(self, factor: f32) -> Rect {
         let w = self.w * factor;
@@ -258,6 +269,8 @@ pub struct Renderer {
     pub waited: std::time::Duration,
     /// a thread uploading pictures, where the platform can have one (else they go up in strips between frames)
     pub uploads: Option<Uploads>,
+    /// the clip in force (UI coordinates), so what's clickable stops where the drawing does
+    pub clipped: Option<Rect>,
 }
 
 pub const SCREEN_W: f32 = 1920.0;
@@ -345,6 +358,7 @@ impl Renderer {
                 fill: 0.0,
                 waited: std::time::Duration::ZERO,
                 uploads: None,
+                clipped: None,
             })
         }
     }
@@ -369,6 +383,7 @@ impl Renderer {
         self.steps.clear();
         self.batch_start = 0;
         self.current = None;
+        self.clipped = None;
         self.text.set_scale(&self.gl, self.scale);
     }
 
@@ -435,6 +450,7 @@ impl Renderer {
     /// Draws only inside `r` (in UI coordinates) until the next call; `None` draws everywhere again.
     pub fn clip(&mut self, r: Option<Rect>) {
         self.flush();
+        self.clipped = r;
         let scissor = r.map(|r| {
             let s = self.scale;
             let (_, fb_height) = self.fb;

@@ -7,9 +7,10 @@ use crate::platform::Key;
 
 use super::feed::DETAIL_SHADE;
 use super::i18n::t;
+use super::pointer::Spot;
 use super::show::NO_PLAYER;
 use super::theme::*;
-use super::ui::{Backdrop, HeroSize, HeroView, Look, Ui, row_scroll};
+use super::ui::{Backdrop, HeroSize, HeroView, Look, Ui, row_arrow_spots, row_scroll};
 use super::worker::{Command, Event};
 use super::{Env, Nav, Page, State};
 
@@ -83,6 +84,23 @@ impl Page for ArtistPage {
         }
     }
 
+    /// The pointer: a tab (area 0, as the arrows, it shows its list) or a video (area 1).
+    fn hover(&mut self, spot: Spot) {
+        match spot.area {
+            0 => {
+                self.zone = Zone::Tabs;
+                if self.tab != spot.index {
+                    self.tab = spot.index;
+                    self.focus = 0;
+                }
+            }
+            _ => {
+                self.zone = Zone::List;
+                self.focus = spot.index;
+            }
+        }
+    }
+
     fn key(&mut self, key: Key, _env: &mut Env) -> Nav {
         let tabs = self.tabs();
         match self.zone {
@@ -125,7 +143,9 @@ impl Page for ArtistPage {
         let mut x = PAD;
         for (index, label) in self.tabs() {
             let look = Look::new(focused && self.zone == Zone::Tabs && index == self.tab, index == self.tab);
-            x += ui.pill_plain(x, tabs_y, 48.0, label, None, 22.0, look) + 6.0;
+            let w = ui.pill_plain(x, tabs_y, 48.0, label, None, 22.0, look);
+            ui.hit(Rect::new(x, tabs_y, w, 48.0), Spot::new(0, 0, index));
+            x += w + 6.0;
         }
         let cards_y = 640.0 + 48.0 + 6.0 + 24.0;
         if self.lists.is_none() {
@@ -146,7 +166,11 @@ impl Page for ArtistPage {
             if x < -EP_STEP || x > 1920.0 {
                 continue;
             }
+            ui.hit(Rect::new(x, cards_y, EP_W, EP_H + 110.0), Spot::new(1, 0, index));
             ui.episode(card, Rect::new(x, cards_y, EP_W, EP_H), focused && self.zone == Zone::List && index == self.focus, 1.0);
         }
+        let (left, right) = row_arrow_spots(list.len(), self.scroll, EP_STEP, 4, 2);
+        let spot = |index| Spot::new(1, 0, index);
+        ui.row_arrows(cards_y + EP_H / 2.0, left.map(spot), right.map(spot));
     }
 }
