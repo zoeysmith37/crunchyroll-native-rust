@@ -188,6 +188,9 @@ pub struct PlayerPage {
     /// the position the player reported last and when it changed: subtitles go by it between its updates (4 a
     /// second), so they don't come up to a quarter of a second late
     clock: Option<(Duration, Instant)>,
+    /// the settings' subtitle size and timing (shown this much later; earlier when negative)
+    subtitle_scale: f32,
+    subtitle_delay_ms: i32,
     /// it was playing (not paused) when last seen, and the times it was picked up again after stopping
     was_playing: bool,
     resumes: u32,
@@ -261,7 +264,7 @@ impl PlayerPage {
         let now = Instant::now();
         PlayerPage {
             card,
-            wanted: Wanted { audio: None, subtitles: None, max_height: 1080, from, drawn: true },
+            wanted: Wanted { audio: None, subtitles: None, max_height: 1080, from, drawn: true, adaptive: true },
             requested: None,
             request: 0,
             playback: None,
@@ -279,6 +282,8 @@ impl PlayerPage {
             drawn_sub: None,
             subs: None,
             clock: None,
+            subtitle_scale: 1.0,
+            subtitle_delay_ms: 0,
             was_playing: false,
             resumes: 0,
             state_logged: None,
@@ -840,11 +845,12 @@ impl PlayerPage {
                 self.reopen(env.worker, id);
             }
             MenuKind::Quality => {
-                let height = max_height(&value);
+                let (height, adaptive) = (max_height(&value), value == "adaptive");
                 env.state.settings.video_quality = value;
                 env.state.settings.save();
-                if height != self.wanted.max_height {
+                if height != self.wanted.max_height || adaptive != self.wanted.adaptive {
                     self.wanted.max_height = height;
+                    self.wanted.adaptive = adaptive;
                     self.reopen(env.worker, None);
                 }
             }
@@ -928,7 +934,7 @@ impl PlayerPage {
     /// the top, white with a dark outline.
     fn draw_subtitles(&self, ui: &mut Ui, at: Duration) {
         let Some((_, track)) = &self.subs else { return };
-        let size = 46.0;
+        let size = 46.0 * self.subtitle_scale;
         let line_h = size * 1.3;
         let max_w = SCREEN_W - 2.0 * 160.0;
         let mut bottom_lines = Vec::new();
@@ -1178,7 +1184,10 @@ impl Page for PlayerPage {
         self.wanted.audio = env.state.account.audio();
         self.wanted.subtitles = profile.map(|profile| profile.subtitle_language.clone()).filter(|s| !s.is_empty());
         self.wanted.max_height = max_height(&env.state.settings.video_quality);
+        self.wanted.adaptive = env.state.settings.video_quality == "adaptive";
         self.wanted.drawn = env.state.settings.subtitles != "hardsub";
+        self.subtitle_scale = env.state.settings.subtitle_scale();
+        self.subtitle_delay_ms = env.state.settings.subtitle_delay_ms;
         if self.card.kind == Kind::Episode {
             self.send(env.worker, Command::EpisodeRating(self.card.id.clone()));
         }
@@ -1543,7 +1552,7 @@ impl Page for PlayerPage {
             draw_demo_picture(ui);
         }
         if self.jump.is_none() && !still_seeking {
-            let at = smooth_position(self.clock, status.state == PlayState::Playing, now);
+            let at = subtitle_time(smooth_position(self.clock, status.state == PlayState::Playing, now), self.subtitle_delay_ms);
             self.draw_subtitles(ui, at);
         }
         if self.shown > 0.0 {
@@ -1626,6 +1635,12 @@ fn outlined(ui: &mut Ui, text: &str, size: f32, y: f32) {
         ui.gfx.text(Font::SemiBold, size, x + dx, y + dy, text, edge, None);
     }
     ui.gfx.text(Font::SemiBold, size, x, y, text, Color(1.0, 1.0, 1.0, 1.0), None);
+}
+
+/// The time the subtitles are looked up at: `delay_ms` later shows them later (they're looked up as of earlier).
+fn subtitle_time(at: Duration, delay_ms: i32) -> Duration {
+    let delay = Duration::from_millis(delay_ms.unsigned_abs() as u64);
+    if delay_ms >= 0 { at.saturating_sub(delay) } else { at + delay }
 }
 
 /// The picture's position for the subtitles: the last one reported, run on while it plays (the player reports 4
@@ -1712,7 +1727,7 @@ fn option_name(kind: MenuKind, value: &str) -> String {
     match kind {
         MenuKind::Subtitles if value == "off" => t("Off").into(),
         MenuKind::Subtitles | MenuKind::Audio => language_name(value),
-        MenuKind::Quality if value == "adaptive" => t("Best").into(),
+        MenuKind::Quality if value == "adaptive" => t("Auto").into(),
         MenuKind::Quality => value.into(),
     }
 }
@@ -1927,6 +1942,16 @@ mod tests {
         assert!(page.subs.is_none(), "the English lines don't stay up under Spanish");
         page.draw_subtitles_from(&worker, None);
         assert!(page.drawn_sub.is_none());
+    }
+
+    #[test]
+    fn the_timing_setting_moves_the_subtitles() {
+        let at = Duration::from_secs(10);
+        // "0.2 s later": at 10 s the lines of 9.8 s show, so each comes up 0.2 s later
+        assert_eq!(subtitle_time(at, 200), Duration::from_millis(9800));
+        assert_eq!(subtitle_time(at, -500), Duration::from_millis(10_500));
+        assert_eq!(subtitle_time(at, 0), at);
+        assert_eq!(subtitle_time(Duration::from_millis(100), 1000), Duration::ZERO, "no time before the start");
     }
 
     #[test]
