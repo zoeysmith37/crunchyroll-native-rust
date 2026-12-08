@@ -80,6 +80,8 @@ home screen and 136 MB for the web app plus 59 MB for its service
 ## Requirements
 
 - An **LG webOS TV**. Built and tested on webOS 6.5 (OLED C1, 2021). webOS 5 and 7+ may work but are untested.
+  Newer TVs (webOS 23 and later), which have `libwidevine-wrapper.so` instead of `libwvcdm_shared.so`, are supported
+  from 1.0.5 on but still experimental: see [Newer TVs](#newer-tvs-webos-23-and-later).
 - **Developer Mode** or a **rooted TV with Homebrew Channel**, to install an IPK.
 - A **Crunchyroll account**; most of the catalog needs a premium plan. Each playback uses one of your plan's
   simultaneous streams and gives it back when the player closes.
@@ -116,9 +118,50 @@ it alive.
 **Remote:** arrows to move, OK to choose, Back to go back. In the player: Up for the seek bar, Left/Right to scrub
 (OK jumps there), OK to pause; the remote's play, pause, fast-forward and rewind keys work too.
 
+## Newer TVs (webOS 23 and later)
+
+The player hosts the TV's own Widevine library, the one LG's web engine uses for EME. Up to webOS 22 that's
+`/usr/lib/libwvcdm_shared.so`; from webOS 23 the TV has `/usr/lib/libwidevine-wrapper.so` instead, the same
+interface in front of LG's Widevine service (`com.webos.service.widevine`). `libwidevine_ce_cdm_shared.so`, which
+both kinds of TV have, is the raw CE CDM underneath and not something the player can load (symlinking it to
+`libwvcdm_shared.so` gets `undefined symbol: InitializeCdmModule_10`).
+
+The player picks whichever of the two is there and drives the newer one the way Kodi does on the same TVs. The log
+(`crunchy.log`, see the FAQ) says which:
+
+```
+cdm: loaded libwidevine-wrapper.so.1
+cdm: libwidevine-wrapper (webOS 23+) 17.1.1, hardware-secure codecs true
+player: secure video path PipelineDrm { svp_version: Some(40), drm_type: Some("WIDEVINE_MODULAR") }
+```
+
+If video still doesn't play, the settings can be changed without rebuilding: put a `drm.json` next to `crunchy.log`
+(`/media/developer/apps/usr/palm/data/com.crunchyroll.webos.native/drm.json`) and restart the app. Every key is
+optional:
+
+```json
+{
+  "library": "libwidevine-wrapper.so",
+  "hardwareSecureCodecs": true,
+  "svpVersion": 40,
+  "drmType": "WIDEVINE_MODULAR"
+}
+```
+
+- `library`: a name or path to load instead of looking for the two known libraries.
+- `hardwareSecureCodecs`: what the CDM is asked for (`true` for the wrapper, `false` for the old library).
+- `svpVersion`: `0` leaves it out of the media pipeline's load payload (as on webOS 6), `30` is for webOS 4.
+- `drmType`: `""` leaves it out.
+
+The things worth trying, one at a time, if the default doesn't play: `{"svpVersion": 0, "drmType": ""}` (the webOS 6
+payload), then `{"hardwareSecureCodecs": false}`. If the log says `luna: registering as com.webos.widevine-wrapper…
+was refused`, the wrapper was registered anonymously instead; `CRUNCHY_LUNA_FALLBACK=0` turns that off when the app is
+started from a shell.
+
 ## Building from source
 
-Needs Rust (stable, with the `armv7-unknown-linux-gnueabi` target), [Zig](https://ziglang.org),
+Needs Rust (stable, with the `armv7-unknown-linux-gnueabi` target, or `-Zbuild-std` with the standard library's
+source when that target can't be installed), [Zig](https://ziglang.org),
 [`cargo-zigbuild`](https://github.com/rust-cross/cargo-zigbuild) and the webOS CLI (`ares-package`). The TV's
 libraries (EGL, GLES, the CDM and the media pipeline) are loaded at run time, so no SDK is needed.
 
@@ -127,6 +170,7 @@ cargo run -p crunchy-tv     # simulator on macOS: arrows, Enter, Esc (no video)
 ./tools/release.sh          # build/com.crunchyroll.webos.native_<version>_arm.ipk, as released
 ./tools/install.sh          # install it on a rooted TV and launch it (over ssh)
 ./tools/push.sh             # dev loop: replace the installed binary and relaunch
+./tools/test-fake-cdm.sh    # the Widevine host against a stand-in for LG's library (Linux)
 ```
 
 Icons: [Framework7 Icons](https://github.com/framework7io/framework7-icons) (MIT), drawn after Apple's SF Symbols

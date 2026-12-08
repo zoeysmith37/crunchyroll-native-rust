@@ -7,8 +7,8 @@ license.workspace = true
 [dependencies]
 anyhow = "1.0.104"
 base64 = "0.22"
-crunchy-core = { version = "1.0.4", path = "../core" }
-crunchy-player = { version = "1.0.4", path = "../player" }
+crunchy-core = { version = "1.0.5", path = "../core" }
+crunchy-player = { version = "1.0.5", path = "../player" }
 fontdue = "0.9.5"
 futures-util = "0.3.34"
 glow = "0.18.0"
@@ -27,6 +27,7 @@ winit = "0.30.13"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 bitflags = "2"
+libc = "0.2.191"
 khronos-egl = { version = "6.0.0", features = ["dynamic"] }
 wayland-backend = { version = "0.3.17", features = ["client_system", "dlopen"] }
 wayland-client = "0.31.15"

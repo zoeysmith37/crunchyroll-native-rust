@@ -33,6 +33,8 @@ async fn main() -> Result<()> {
         become_owner_of(&dir)?;
     }
     log(&format!("uid {} gid {}", unsafe { libc::getuid() }, unsafe { libc::getgid() }));
+    // the same overrides the app reads (drm.json in its data folder)
+    crunchy_player::cdm::configure(crunchy_player::cdm::Config::from_file(&dir.join("drm.json")).unwrap_or_default());
 
     let platform = Platform::load(&dir, false).await?;
     let session = Session::restore(Store::new(&dir), platform, Locale::es_419).await?.context("not signed in")?;
@@ -112,7 +114,8 @@ async fn run(crunchy: &Crunchyroll, stream: &Stream, id: &str) -> Result<()> {
     }
     log(&format!("pssh: {} bytes", pssh.len()));
 
-    log(&format!("cdm version {}", Widevine::version()?));
+    log(&format!("cdm version {} from {}", Widevine::version()?, Widevine::backend()?.describe()));
+    log(&format!("pipeline would be told {:?}", Widevine::pipeline_drm()));
     let started = Instant::now();
     let mut cdm = Widevine::new()?;
     log(&format!("cdm ready in {:?}", started.elapsed()));
@@ -135,13 +138,15 @@ async fn run(crunchy: &Crunchyroll, stream: &Stream, id: &str) -> Result<()> {
         let out = cdm.decrypt(&encrypted(&es, sample, &video_track))?;
         let changed = es.0.iter().zip(&out).filter(|(a, b)| a != b).count();
         let first_change = es.0.iter().zip(&out).position(|(a, b)| a != b);
+        // an `ibpi` record is the sample serialized for the secure video path
         log(&format!(
-            "video pts {} key {} in {} ({:?}) out {}, {changed} bytes changed from {first_change:?}",
+            "video pts {} key {} in {} ({:?}) out {}, {changed} bytes changed from {first_change:?}, head {}",
             sample.pts_ns(video_track.timescale) / 1_000_000,
             sample.keyframe,
             es.0.len(),
             es.1,
             out.len(),
+            hex(&out[..out.len().min(8)]),
         ));
     }
     let first_audio = audio_segments[1].data().await?;
@@ -185,6 +190,7 @@ fn encrypted<'a>(es: &'a (Vec<u8>, Vec<Subsample>), sample: &'a Sample, track: &
         subsamples: &es.1,
         pattern: protection.map_or((0, 0), |p| (p.crypt_blocks as u32, p.skip_blocks as u32)),
         timestamp_us: (sample.pts_ns(track.timescale) / 1000) as i64,
+        video: track.kind == mp4::Kind::Video,
     }
 }
 

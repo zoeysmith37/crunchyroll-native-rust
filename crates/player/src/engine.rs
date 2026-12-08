@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::cdm::{Encrypted, Scheme, Widevine};
+use crate::cdm::{Encrypted, PipelineDrm, Scheme, Widevine};
 use crate::mp4::{self, Codec, Sample, Track};
 use crate::starfish::{EVENT_POSITION, Fed, Pipeline};
 use crate::{State, Status, Subsample, es};
@@ -123,7 +123,14 @@ impl Player {
         let status = Arc::new(Mutex::new(Status { state: State::Loading, position: from, duration }));
         take_decoder();
         let loading = Instant::now();
-        let loaded = Pipeline::new().and_then(|mut pipeline| Ok((pipeline.load(&load_payload(&media, &setup, from))?, pipeline)));
+        let drm = Widevine::pipeline_drm();
+        let track = &media.video.track;
+        let payload = load_payload((track.width, track.height), &setup, from, &drm);
+        crate::debug_log!("player: load payload {payload}");
+        if drm != PipelineDrm::default() {
+            eprintln!("player: secure video path {drm:?}");
+        }
+        let loaded = Pipeline::new().and_then(|mut pipeline| Ok((pipeline.load(&payload)?, pipeline)));
         let (events, pipeline) = match loaded {
             Ok(loaded) => loaded,
             Err(error) => {
@@ -166,13 +173,14 @@ impl Drop for Player {
     }
 }
 
-/// The TV's Chromium sends this for Crunchyroll (captured with ls-monitor), the video window and start included.
-fn load_payload(media: &Media, setup: &Setup, from: Duration) -> String {
-    let track = &media.video.track;
-    serde_json::json!({"args": [{
+/// The TV's Chromium sends this for Crunchyroll (captured with ls-monitor on webOS 6), the video window and start
+/// included. With the newer Widevine library the secure video path is named too (`svpVersion`, `drm.type`), as
+/// Kodi's webOS pipeline does for Widevine.
+fn load_payload((width, height): (u16, u16), setup: &Setup, from: Duration, drm: &PipelineDrm) -> String {
+    let mut payload = serde_json::json!({"args": [{
         "mediaTransportType": "BUFFERSTREAM",
         "option": {
-            "adaptiveStreaming": {"maxFrameRate": 60, "maxHeight": track.height.max(1080), "maxWidth": track.width.max(1920)},
+            "adaptiveStreaming": {"maxFrameRate": 60, "maxHeight": height.max(1080), "maxWidth": width.max(1920)},
             "appId": setup.app_id,
             "externalStreamingInfo": {
                 "contents": {
@@ -186,8 +194,15 @@ fn load_payload(media: &Media, setup: &Setup, from: Duration) -> String {
             "queryPosition": true,
             "windowId": setup.window_id
         }
-    }]})
-    .to_string()
+    }]});
+    let option = &mut payload["args"][0]["option"];
+    if let Some(version) = drm.svp_version {
+        option["externalStreamingInfo"]["svpVersion"] = version.into();
+    }
+    if let Some(kind) = &drm.drm_type {
+        option["drm"] = serde_json::json!({"type": kind});
+    }
+    payload.to_string()
 }
 
 /// One access unit ready to feed.
@@ -301,6 +316,7 @@ fn encrypted<'a>(data: &'a [u8], subsamples: &'a [Subsample], sample: &'a Sample
         subsamples,
         pattern: protection.map_or((0, 0), |p| (p.crypt_blocks as u32, p.skip_blocks as u32)),
         timestamp_us: (sample.pts_ns(track.timescale) / 1000) as i64,
+        video: track.kind == mp4::Kind::Video,
     }
 }
 
@@ -625,5 +641,40 @@ impl Feeder {
 
     fn set_state(&self, state: State) {
         self.status.lock().unwrap().state = state;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn setup() -> Setup {
+        Setup { app_id: "com.crunchyroll.webos.native".into(), window_id: "_window_1".into(), from: Duration::ZERO }
+    }
+
+    #[test]
+    fn the_legacy_payload_is_the_one_chromium_sent_on_webos_6() {
+        let payload: serde_json::Value =
+            serde_json::from_str(&load_payload((1920, 1080), &setup(), Duration::from_secs(3), &PipelineDrm::default()))
+                .unwrap();
+        let option = &payload["args"][0]["option"];
+        assert_eq!(payload["args"][0]["mediaTransportType"], "BUFFERSTREAM");
+        assert_eq!(option["windowId"], "_window_1");
+        assert_eq!(option["externalStreamingInfo"]["contents"]["esInfo"]["ptsToDecode"], 3_000_000_000u64);
+        assert!(option["externalStreamingInfo"].get("svpVersion").is_none());
+        assert!(option.get("drm").is_none());
+    }
+
+    #[test]
+    fn the_wrapper_payload_names_the_secure_video_path_like_kodi() {
+        let drm = PipelineDrm { svp_version: Some(40), drm_type: Some("WIDEVINE_MODULAR".into()) };
+        let payload: serde_json::Value =
+            serde_json::from_str(&load_payload((1920, 1080), &setup(), Duration::ZERO, &drm)).unwrap();
+        let option = &payload["args"][0]["option"];
+        assert_eq!(option["externalStreamingInfo"]["svpVersion"], 40);
+        assert_eq!(option["drm"]["type"], "WIDEVINE_MODULAR");
+        // the rest is untouched
+        assert_eq!(option["externalStreamingInfo"]["contents"]["format"], "RAW");
+        assert_eq!(option["appId"], "com.crunchyroll.webos.native");
     }
 }
