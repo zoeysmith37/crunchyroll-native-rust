@@ -23,6 +23,8 @@ pub struct Wanted {
     pub from: Duration,
     /// subtitles drawn by the app where it can (Settings: "Drawn by the app"), else burned into the picture
     pub drawn: bool,
+    /// the quality follows the network (up to `max_height`), else the best up to `max_height` throughout
+    pub adaptive: bool,
 }
 
 /// A subtitle file the app can draw.
@@ -313,7 +315,7 @@ pub async fn open(
         let tracks = Tracks::of(&handle.id, stream, wanted);
         let bif = bif_link(&stream.bifs);
         let burn = tracks.burned(stream);
-        let player = tv::start(crunchy, &handle.id, stream, burn, wanted.max_height, wanted.from).await?;
+        let player = tv::start(crunchy, &handle.id, stream, burn, wanted.max_height, wanted.adaptive, wanted.from).await?;
         eprintln!("player: the stream open already, played again in {:?}", started.elapsed());
         return Ok(Playback { player, tracks, bif, stream: Some(handle) });
     }
@@ -343,7 +345,7 @@ pub async fn open(
     let burn = tracks.burned(&stream);
     let handle = Arc::new(StreamHandle { id: id.clone(), stream: Some(stream), runtime: tokio::runtime::Handle::current() });
     let stream = handle.stream.as_ref().expect("stream");
-    let player = tv::start(crunchy, &id, stream, burn, wanted.max_height, wanted.from).await?;
+    let player = tv::start(crunchy, &id, stream, burn, wanted.max_height, wanted.adaptive, wanted.from).await?;
     Ok(Playback { player, tracks, bif, stream: Some(handle) })
 }
 
@@ -385,12 +387,14 @@ mod tv {
     use crunchy_player::engine::{Media, Player, Rendition, Segment, Setup};
     use crunchy_player::mp4::{self, Init, Kind};
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn start(
         crunchy: &Crunchyroll,
         content_id: &str,
         stream: &Stream,
         burn: Option<crunchy_core::crunchyroll_rs::Locale>,
         max_height: u32,
+        adaptive: bool,
         from: Duration,
     ) -> Result<Player> {
         let started = Instant::now();
@@ -402,23 +406,36 @@ mod tv {
             Some(data) => data,
             None => stream.stream_data(None).await?.context("no stream data")?,
         };
-        let video = data
-            .video
-            .iter()
-            .filter(|video| video.resolution.height <= u64::from(max_height))
-            .max_by_key(|video| video.bandwidth)
-            .or_else(|| data.video.iter().min_by_key(|video| video.resolution.height))
-            .context("no video")?;
+        // the qualities up to the height wanted, lowest first: all of them for automatic, the best one otherwise
+        let mut fitting: Vec<_> = data.video.iter().filter(|video| video.resolution.height <= u64::from(max_height)).collect();
+        if fitting.is_empty() {
+            fitting.extend(data.video.iter().min_by_key(|video| video.resolution.height));
+        }
+        fitting.sort_by_key(|video| video.bandwidth);
+        fitting.dedup_by_key(|video| video.resolution.height);
+        let best = *fitting.last().context("no video")?;
+        let chosen: Vec<_> = if adaptive { fitting } else { vec![best] };
         let audio = data.audio.iter().max_by_key(|audio| audio.bandwidth).context("no audio")?;
-        eprintln!("player: {}x{} {}kbps, audio {}kbps", video.resolution.width, video.resolution.height, video.bandwidth / 1000, audio.bandwidth / 1000);
-        let (video_segments, audio_segments) = tokio::try_join!(video.segments(), audio.segments())?;
-        let ((video_rendition, video_init), (audio_rendition, _)) =
-            tokio::try_join!(rendition(&video_segments, Kind::Video), rendition(&audio_segments, Kind::Audio))?;
+        let heights: Vec<u64> = chosen.iter().map(|video| video.resolution.height).collect();
+        eprintln!("player: video {heights:?} (best {}kbps), audio {}kbps", best.bandwidth / 1000, audio.bandwidth / 1000);
 
-        // Widevine's init data: the init segment's pssh boxes, else the manifest's
-        let mut pssh = video_init.pssh_for(&mp4::WIDEVINE);
+        // every quality's segments and init segment at once, and the audio's
+        let videos = futures_util::future::try_join_all(chosen.iter().map(|video| async move {
+            let segments = video.segments().await?;
+            let (rendition, init) = rendition(&segments, Kind::Video, video.bandwidth).await?;
+            anyhow::Ok((rendition, init))
+        }));
+        let audio_rendition = async {
+            let segments = audio.segments().await?;
+            anyhow::Ok(rendition(&segments, Kind::Audio, audio.bandwidth).await?.0)
+        };
+        let (videos, audio_rendition) = tokio::try_join!(videos, audio_rendition)?;
+        let (mut videos, inits): (Vec<Rendition>, Vec<Init>) = videos.into_iter().unzip();
+
+        // Widevine's init data: the best quality's init segment's pssh boxes, else the manifest's
+        let mut pssh = inits.last().map(|init| init.pssh_for(&mp4::WIDEVINE)).unwrap_or_default();
         if pssh.is_empty() {
-            for drm in video.drm.iter().flat_map(|drm| &drm.types) {
+            for drm in best.drm.iter().flat_map(|drm| &drm.types) {
                 if let MediaStreamDRMType::Widevine { pssh: boxes } = drm {
                     for pssh_box in boxes {
                         pssh.extend(B64.decode(pssh_box.trim())?);
@@ -434,15 +451,33 @@ mod tv {
         })
         .await??;
         let license = play::widevine_license(crunchy, &stream.drm.drm_url, content_id, &stream.token, challenge).await?;
-        let cdm = tokio::task::spawn_blocking(move || -> Result<Widevine> {
+        let (cdm, keys) = tokio::task::spawn_blocking(move || -> Result<(Widevine, Vec<crunchy_player::cdm::Key>)> {
             let keys = cdm.update(&license)?;
             if !keys.is_empty() && keys.iter().all(|key| key.status != 0) {
                 bail!("the license's keys can't be used here");
             }
-            Ok(cdm)
+            Ok((cdm, keys))
         })
         .await??;
         eprintln!("player: licensed in {:?}", started.elapsed());
+
+        // only qualities whose key came with the license, and whose segments line up with the best one's
+        let reference = videos.last().map(|best| best.segments.clone()).unwrap_or_default();
+        let usable_keys: Vec<Vec<u8>> = keys.iter().filter(|key| key.status == 0).map(|key| key.id.clone()).collect();
+        let count = videos.len();
+        videos = videos
+            .into_iter()
+            .enumerate()
+            .filter(|(index, video)| {
+                *index + 1 == count
+                    || (playable(&video.track, &usable_keys, keys.is_empty())
+                        && crunchy_player::engine::aligned(&reference, &video.segments))
+            })
+            .map(|(_, video)| video)
+            .collect();
+        if videos.len() < count {
+            eprintln!("player: {} of {count} qualities left out (no key for them, or segments that don't line up)", count - videos.len());
+        }
 
         // the page asked for the window before asking for the video: its id is normally here by now
         let window_id = loop {
@@ -454,7 +489,7 @@ mod tv {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         };
-        let media = Media { video: video_rendition, audio: audio_rendition };
+        let media = Media { videos, audio: audio_rendition };
         let setup = Setup { app_id: crate::platform::app_id(), window_id, from };
         // blocking: it waits for the last pipeline to give the decoder back (up to 5 s) and loads over luna, which
         // would hold one of the worker's two threads (pictures and the catalog) all that time. If this request is
@@ -463,8 +498,16 @@ mod tv {
         tokio::task::spawn_blocking(move || Player::start(media, cdm, setup, runtime)).await?
     }
 
+    /// Whether the license unlocks `track`: clear, or its key came with status usable (or the CDM listed none).
+    fn playable(track: &mp4::Track, usable: &[Vec<u8>], none_listed: bool) -> bool {
+        match &track.protection {
+            None => true,
+            Some(protection) => none_listed || usable.iter().any(|id| id[..] == protection.key_id[..]),
+        }
+    }
+
     /// A rendition's track (from its init segment) and media segments.
-    async fn rendition(segments: &[StreamSegment], kind: Kind) -> Result<(Rendition, Init)> {
+    async fn rendition(segments: &[StreamSegment], kind: Kind, bandwidth: u64) -> Result<(Rendition, Init)> {
         let (first, rest) = segments.split_first().context("no segments")?;
         let init = Init::parse(&first.data().await?)?;
         let track = init.track(kind).context("no track of that kind")?.clone();
@@ -472,7 +515,7 @@ mod tv {
             .iter()
             .map(|segment| Segment { url: segment.url.clone(), range: segment.range, duration: segment.length })
             .collect();
-        Ok((Rendition { track, segments }, init))
+        Ok((Rendition { track, segments, bandwidth }, init))
     }
 }
 

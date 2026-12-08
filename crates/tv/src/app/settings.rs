@@ -24,7 +24,7 @@ use super::{Env, Nav, Page, State};
 pub struct Settings {
     #[serde(skip)]
     path: PathBuf,
-    /// adaptive (the best there is, up to 1080p: Crunchyroll has nothing taller), 1080p, 720p, 480p, 360p, 240p
+    /// adaptive (follows the network, up to 1080p: Crunchyroll has nothing taller), 1080p, 720p, 480p, 360p, 240p
     pub video_quality: String,
     /// softsub (drawn by the app where its font has the language, else burned in) or hardsub (always burned in)
     pub subtitles: String,
@@ -32,6 +32,10 @@ pub struct Settings {
     pub previews: bool,
     /// seconds "Saltar intro" (and the like) shows on its own; after them, it shows with the controls
     pub skip_for: u32,
+    /// drawn subtitles' size: small, normal, large, huge
+    pub subtitle_size: String,
+    /// drawn subtitles shown this many milliseconds later (earlier when negative)
+    pub subtitle_delay_ms: i32,
     /// the player's controls drawn smaller
     pub small_controls: bool,
     /// detailed log lines in crunchy.log (also `CRUNCHY_DEBUG=1`)
@@ -63,6 +67,8 @@ impl Default for Settings {
             subtitles: "softsub".into(),
             previews: true,
             skip_for: 10,
+            subtitle_size: "normal".into(),
+            subtitle_delay_ms: 0,
             small_controls: false,
             debug_log: false,
             continue_first: false,
@@ -134,6 +140,8 @@ enum Row {
     Subtitles,
     Previews,
     SkipFor,
+    SubtitleSize,
+    SubtitleTiming,
     ControlsSize,
     DebugLog,
     FirstRow,
@@ -156,6 +164,8 @@ impl Row {
             Row::Subtitles => t("Subtitles"),
             Row::Previews => t("Previews"),
             Row::SkipFor => t("Show “Skip intro”"),
+            Row::SubtitleSize => t("Subtitle size"),
+            Row::SubtitleTiming => t("Subtitle timing"),
             Row::ControlsSize => t("Controls size"),
             Row::DebugLog => t("Detailed log"),
             Row::FirstRow => t("First row"),
@@ -178,6 +188,8 @@ impl Row {
             Row::Subtitles | Row::SubtitleLanguage => Icon::Bubble,
             Row::Previews => Icon::Photo,
             Row::SkipFor => Icon::Skip,
+            Row::SubtitleSize => Icon::TextSize,
+            Row::SubtitleTiming => Icon::Clock,
             Row::ControlsSize => Icon::TextSize,
             Row::DebugLog => Icon::Info,
             Row::FirstRow => Icon::Rows,
@@ -197,12 +209,41 @@ impl Row {
     }
 }
 
+/// Subtitle timing's steps, in milliseconds: earlier (negative) or later.
+const SUBTITLE_DELAYS: [i32; 13] = [-1000, -750, -500, -300, -200, -100, 0, 100, 200, 300, 500, 750, 1000];
+
+/// "0.25 s later", with the interface's decimal separator.
+fn delay_label(ms: i32) -> String {
+    if ms == 0 {
+        return t("In sync").into();
+    }
+    let seconds = format!("{:.2}", ms.unsigned_abs() as f32 / 1000.0);
+    let seconds = seconds.trim_end_matches('0').trim_end_matches('.').to_string();
+    let seconds = if i18n::lang() == Lang::En { seconds } else { seconds.replace('.', ",") };
+    if ms < 0 { tr!("{} s earlier", seconds) } else { tr!("{} s later", seconds) }
+}
+
+impl Settings {
+    /// How much bigger than normal drawn subtitles are.
+    pub fn subtitle_scale(&self) -> f32 {
+        match self.subtitle_size.as_str() {
+            "small" => 0.8,
+            "large" => 1.25,
+            "huge" => 1.5,
+            _ => 1.0,
+        }
+    }
+}
+
 const CONTENT_LANGUAGES: [&str; 11] =
     ["ar-SA", "de-DE", "en-US", "es-419", "es-ES", "fr-FR", "it-IT", "pt-BR", "pt-PT", "ru-RU", "hi-IN"];
 
 fn sections() -> Vec<(&'static str, Vec<Row>)> {
     vec![
-        (t("PLAYBACK"), vec![Row::Quality, Row::Subtitles, Row::Previews, Row::SkipFor, Row::ControlsSize]),
+        (
+            t("PLAYBACK"),
+            vec![Row::Quality, Row::Subtitles, Row::SubtitleSize, Row::SubtitleTiming, Row::Previews, Row::SkipFor, Row::ControlsSize],
+        ),
         (t("HOME"), vec![Row::FirstRow, Row::Interface, Row::Clock]),
         (t("DISPLAY"), vec![Row::Resolution]),
         (
@@ -220,7 +261,7 @@ fn options(row: Row, state: &State) -> Vec<(String, String)> {
     let pairs = |list: &[(&str, &str)]| list.iter().map(|(v, l)| (v.to_string(), l.to_string())).collect();
     match row {
         Row::Quality => pairs(&[
-            ("adaptive", t("Best (up to 1080p)")),
+            ("adaptive", t("Automatic")),
             ("1080p", "Full HD (1080p)"),
             ("720p", "HD (720p)"),
             ("480p", "SD (480p)"),
@@ -230,6 +271,8 @@ fn options(row: Row, state: &State) -> Vec<(String, String)> {
         Row::Subtitles => pairs(&[("hardsub", t("Burned into the video (Hardsub)")), ("softsub", t("Drawn by the app (Softsub)"))]),
         Row::Previews => pairs(&[("yes", t("Yes")), ("no", t("No"))]),
         Row::SkipFor => [5, 10, 15, 30].iter().map(|seconds| (seconds.to_string(), tr!("{} seconds", seconds))).collect(),
+        Row::SubtitleSize => pairs(&[("small", t("Small")), ("normal", t("Normal")), ("large", t("Large")), ("huge", t("Extra large"))]),
+        Row::SubtitleTiming => SUBTITLE_DELAYS.iter().map(|ms| (ms.to_string(), delay_label(*ms))).collect(),
         Row::FirstRow => pairs(&[("suggestions", t("Suggestions")), ("continue", t("Continue watching"))]),
         Row::Interface => pairs(&[("full", t("Full")), ("lite", t("Lite"))]),
         Row::ControlsSize => pairs(&[("normal", t("Normal")), ("small", t("Small"))]),
@@ -270,6 +313,8 @@ fn value(row: Row, state: &State) -> Option<String> {
         Row::Subtitles => s.subtitles.clone(),
         Row::Previews => if s.previews { "yes" } else { "no" }.into(),
         Row::SkipFor => s.skip_for.to_string(),
+        Row::SubtitleSize => s.subtitle_size.clone(),
+        Row::SubtitleTiming => s.subtitle_delay_ms.to_string(),
         Row::ControlsSize => if s.small_controls { "small" } else { "normal" }.into(),
         Row::DebugLog => if s.debug_log { "yes" } else { "no" }.into(),
         Row::OpenLastProfile => if s.open_last_profile { "yes" } else { "no" }.into(),
@@ -327,6 +372,8 @@ impl SettingsPage {
             Row::Subtitles => s.subtitles = chosen.into(),
             Row::Previews => s.previews = chosen == "yes",
             Row::SkipFor => s.skip_for = chosen.parse().unwrap_or(10),
+            Row::SubtitleSize => s.subtitle_size = chosen.into(),
+            Row::SubtitleTiming => s.subtitle_delay_ms = chosen.parse().unwrap_or(0),
             Row::ControlsSize => s.small_controls = chosen == "small",
             Row::DebugLog => s.debug_log = chosen == "yes",
             Row::OpenLastProfile => s.open_last_profile = chosen == "yes",
@@ -536,6 +583,20 @@ fn draw_row_box(ui: &mut Ui, r: Rect, focused: bool) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn subtitle_size_and_timing_have_sensible_choices() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.subtitle_scale(), 1.0);
+        settings.subtitle_size = "huge".into();
+        assert_eq!(settings.subtitle_scale(), 1.5);
+        settings.subtitle_size = "nonsense".into();
+        assert_eq!(settings.subtitle_scale(), 1.0, "an unknown size is normal");
+        assert!(super::SUBTITLE_DELAYS.contains(&0));
+        assert_eq!(super::delay_label(0), crate::app::i18n::t("In sync"));
+        let later = super::delay_label(250);
+        assert!(later.contains("25"), "{later}");
+    }
+
     #[test]
     fn old_settings_get_drawn_subtitles_and_lose_4k_once() {
         let dir = std::env::temp_dir().join(format!("crunchy-settings-{}", std::process::id()));

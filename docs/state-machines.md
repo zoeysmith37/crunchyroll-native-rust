@@ -258,6 +258,14 @@ Request keys only grow (`next_key`), so this holds whatever order the commands' 
 (pipeline error event, a segment that can't be had, or the position standing still for 20 s while it should play). `Ended` and `Failed` are final for that
 `Player`.
 
+Automatic quality (`Abr`): every quality up to the cap whose key came with the license and whose segments line up
+(`aligned`) is a rendition to choose from, lowest bitrate first. Each segment comes from `Abr::current()`; its
+video's download time updates the throughput estimate (a slower sample is believed at once, a faster one moves it by a
+fifth), and the choice follows: down at once to the best rendition within 70 % of the estimate, up one step once that
+has allowed it for two segments in a row. It starts from the estimate the last video ended with, else at about 720p.
+A segment carries its own rendition's parameter sets on its keyframe, so the decoder follows a switch; the load
+payload names the largest picture. A fixed quality is one rendition, and never switches.
+
 The decoder: `LOADED` counts pipelines loaded. `take_decoder` waits (≤ 5 s) for 0 and counts one in;
 `give_decoder_back` when the feeder thread ends (after `Unload`). `Player::start` now runs on a blocking thread, so
 that wait never holds one of the worker's two Tokio threads.
@@ -362,8 +370,8 @@ code runs; `chrono` and `ttf-parser` are unmaintained, not vulnerable.
 - **Subtitles: "Drawn by the app"** was read by nothing: every choice played burned-in subtitles. It now draws them
   (above), and is the default; settings version 1 moves everyone to it once.
 - **Video quality: "4K (2160p)"** played at 1080p (the cap in `max_height`; Crunchyroll has nothing taller): gone,
-  saved ones moved to 1080p. **"Automatic"** never adapted (one rendition for the whole video): it's called what it
-  is, "Best (up to 1080p)".
+  saved ones moved to 1080p. **"Automatic"** never adapted (one rendition for the whole video); it now does (§9).
+- **Subtitle size** and **Subtitle timing** (−1 s to +1 s) added for drawn subtitles.
 - The rest (previews, skip button, controls size, detailed log, first row, lite, clock, resolution, top bar tabs,
   interface language, the profile's languages, open last profile) are read where they say.
 

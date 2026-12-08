@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.2.0 — 2026-12-08
+
+### Added
+
+- **Automatic quality that follows the network.** With Video quality on Automatic, every quality up to 1080p is
+  ready, and each segment comes from the best one the connection carries: measured as segments download, down at once
+  when it slows, up a step at a time when it has held fast for two segments, starting from what the last video ended
+  at. Qualities whose key the license didn't include, or whose segments don't line up, are left out. The fixed
+  qualities stay fixed. (1.1.0 had called it "Best (up to 1080p)", which is all it used to be.)
+- **Subtitle size** (small, normal, large, extra large) and **Subtitle timing** (up to a second earlier or later) in
+  Settings → Playback, for drawn subtitles.
+
+
 ## 1.1.0 — 2026-12-08
 
 ### Added
