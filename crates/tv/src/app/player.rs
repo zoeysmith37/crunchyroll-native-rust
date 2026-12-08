@@ -25,6 +25,8 @@ use crate::player::{Playback, SoftSub, StreamHandle, SubtitlePlan, Wanted, plan}
 
 use super::i18n::{Text, t, tr};
 use super::languages;
+use super::pointer::{Act, Spot};
+use super::settings::{subtitle_delays, subtitle_scale_of, subtitle_sizes};
 use super::theme::*;
 use super::worker::{Command, Event, Worker};
 use super::ui::Ui;
@@ -136,7 +138,17 @@ enum MenuKind {
     Subtitles,
     Audio,
     Quality,
+    /// the subtitles menu's size and timing, opened from it over the same button: the subtitles change as the
+    /// focus moves through them, OK keeps it (in the settings too), Back puts it back
+    SubtitleSize,
+    SubtitleTiming,
 }
+
+/// The subtitles menu's lines that open the size and timing menus (after the languages).
+const SIZE_LINE: &str = "@size";
+const TIMING_LINE: &str = "@timing";
+/// A menu shows at most this many lines (it scrolls).
+const MENU_LINES: usize = 6;
 
 /// A menu over its button: the values it offers (named as it's drawn, in the interface's language).
 struct Menu {
@@ -144,7 +156,36 @@ struct Menu {
     options: Vec<String>,
     selected: usize,
     focus: usize,
+    /// the first line in view
+    first: usize,
 }
+
+impl Menu {
+    fn new(kind: MenuKind, options: Vec<String>, selected: usize) -> Menu {
+        let mut menu = Menu { kind, options, selected, focus: selected, first: 0 };
+        menu.keep_in_view();
+        menu
+    }
+
+    /// Scrolls just enough to show the focus (so a line under the pointer stays where it is).
+    fn keep_in_view(&mut self) {
+        let visible = self.options.len().min(MENU_LINES);
+        if self.focus < self.first {
+            self.first = self.focus;
+        } else if self.focus >= self.first + visible {
+            self.first = self.focus + 1 - visible;
+        }
+        self.first = self.first.min(self.options.len() - visible);
+    }
+}
+
+/// The pointer's areas: the picture under everything, a button (its place in the row), the bar, a menu's line, the
+/// skip button.
+const PICTURE_AREA: u8 = 64;
+const BUTTON_AREA: u8 = 60;
+const BAR_AREA: u8 = 61;
+const MENU_AREA: u8 = 62;
+const SKIP_AREA: u8 = 63;
 
 /// Where the arrows are taking the video: it goes there once they rest.
 #[derive(Clone, Copy)]
@@ -800,7 +841,9 @@ impl PlayerPage {
         let Some(tracks) = self.playback.as_ref().map(|playback| &playback.tracks) else { return };
         let (options, current): (Vec<String>, String) = match kind {
             MenuKind::Subtitles => {
-                let options = std::iter::once("off".to_string()).chain(tracks.languages()).collect();
+                // size and timing are the drawn subtitles' (burned-in ones are part of the picture)
+                let extra = if self.wanted.drawn { vec![SIZE_LINE.to_string(), TIMING_LINE.to_string()] } else { Vec::new() };
+                let options = std::iter::once("off".to_string()).chain(tracks.languages()).chain(extra).collect();
                 let current = self.drawn_sub.as_ref().map(|sub| sub.locale.clone()).or_else(|| tracks.subtitle.clone());
                 (options, current.unwrap_or_else(|| "off".into()))
             }
@@ -810,24 +853,93 @@ impl PlayerPage {
                 let current = if QUALITIES.contains(&current.as_str()) { current.clone() } else { "adaptive".into() };
                 (QUALITIES.iter().map(|value| value.to_string()).collect(), current)
             }
+            MenuKind::SubtitleSize | MenuKind::SubtitleTiming => return self.open_subtitle_menu(kind, state),
         };
         let selected = options.iter().position(|value| *value == current).unwrap_or(0);
-        self.menu = Some(Menu { kind, options, selected, focus: selected });
+        self.menu = Some(Menu::new(kind, options, selected));
+    }
+
+    /// The size or timing menu, over the subtitles button.
+    fn open_subtitle_menu(&mut self, kind: MenuKind, state: &State) {
+        let (options, current) = if kind == MenuKind::SubtitleSize {
+            (subtitle_sizes(), state.settings.subtitle_size.clone())
+        } else {
+            (subtitle_delays(), state.settings.subtitle_delay_ms.to_string())
+        };
+        let options: Vec<String> = options.into_iter().map(|(value, _)| value).collect();
+        let selected = options.iter().position(|value| *value == current).unwrap_or(options.len() / 2);
+        self.menu = Some(Menu::new(kind, options, selected));
+    }
+
+    /// Back to the subtitles menu from its size or timing menu, on the line that opened it.
+    fn back_to_subtitles(&mut self, from: MenuKind, state: &State) {
+        self.open_menu(MenuKind::Subtitles, state);
+        let line = if from == MenuKind::SubtitleSize { SIZE_LINE } else { TIMING_LINE };
+        if let Some(menu) = self.menu.as_mut()
+            && let Some(index) = menu.options.iter().position(|value| value == line)
+        {
+            menu.focus = index;
+            menu.keep_in_view();
+        }
+    }
+
+    /// The subtitles drawn as the focus of the size or timing menu says, for now (`settings` back: as saved).
+    fn preview_subtitles(&mut self, settings: &super::settings::Settings) {
+        self.subtitle_scale = settings.subtitle_scale();
+        self.subtitle_delay_ms = settings.subtitle_delay_ms;
+        let Some(menu) = &self.menu else { return };
+        let value = &menu.options[menu.focus];
+        match menu.kind {
+            MenuKind::SubtitleSize => self.subtitle_scale = subtitle_scale_of(value),
+            MenuKind::SubtitleTiming => self.subtitle_delay_ms = value.parse().unwrap_or(0),
+            _ => {}
+        }
     }
 
     fn menu_key(&mut self, key: Key, env: &mut Env) {
         let Some(menu) = self.menu.as_mut() else { return };
+        let kind = menu.kind;
+        let sub = matches!(kind, MenuKind::SubtitleSize | MenuKind::SubtitleTiming);
         match key {
-            Key::Up => menu.focus = menu.focus.saturating_sub(1),
-            Key::Down => menu.focus = (menu.focus + 1).min(menu.options.len().saturating_sub(1)),
-            Key::Ok => {
-                let (kind, value, changed) = (menu.kind, menu.options[menu.focus].clone(), menu.focus != menu.selected);
-                self.menu = None;
-                if changed {
-                    self.choose(kind, value, env);
+            Key::Up | Key::Down => {
+                menu.focus = if key == Key::Up {
+                    menu.focus.saturating_sub(1)
+                } else {
+                    (menu.focus + 1).min(menu.options.len().saturating_sub(1))
+                };
+                menu.keep_in_view();
+                if sub {
+                    self.preview_subtitles(&env.state.settings);
                 }
             }
-            Key::Back | Key::Left | Key::Right => self.menu = None,
+            Key::Ok => {
+                let (value, changed) = (menu.options[menu.focus].clone(), menu.focus != menu.selected);
+                self.menu = None;
+                match value.as_str() {
+                    SIZE_LINE if kind == MenuKind::Subtitles => self.open_subtitle_menu(MenuKind::SubtitleSize, env.state),
+                    TIMING_LINE if kind == MenuKind::Subtitles => self.open_subtitle_menu(MenuKind::SubtitleTiming, env.state),
+                    _ if sub => {
+                        if changed {
+                            self.choose(kind, value, env);
+                        }
+                        self.back_to_subtitles(kind, env.state);
+                    }
+                    _ if changed => self.choose(kind, value, env),
+                    _ => {}
+                }
+            }
+            // the size or timing goes back as it was; Back returns to the subtitles menu
+            Key::Back if sub => {
+                self.menu = None;
+                self.preview_subtitles(&env.state.settings);
+                self.back_to_subtitles(kind, env.state);
+            }
+            Key::Back | Key::Left | Key::Right => {
+                self.menu = None;
+                if sub {
+                    self.preview_subtitles(&env.state.settings);
+                }
+            }
             _ => {}
         }
     }
@@ -843,6 +955,16 @@ impl PlayerPage {
                     .map(|(_, id)| id.clone());
                 self.wanted.audio = Some(value);
                 self.reopen(env.worker, id);
+            }
+            MenuKind::SubtitleSize => {
+                env.state.settings.subtitle_size = value;
+                env.state.settings.save();
+                self.subtitle_scale = env.state.settings.subtitle_scale();
+            }
+            MenuKind::SubtitleTiming => {
+                env.state.settings.subtitle_delay_ms = value.parse().unwrap_or(0);
+                env.state.settings.save();
+                self.subtitle_delay_ms = env.state.settings.subtitle_delay_ms;
             }
             MenuKind::Quality => {
                 let (height, adaptive) = (max_height(&value), value == "adaptive");
@@ -981,6 +1103,10 @@ impl PlayerPage {
         let (bar_y, bar_h) = (self.y(BAR_Y), self.size(BAR_H));
         let width = SCREEN_W - 2.0 * SIDE;
         let share = if duration.is_zero() { 0.0 } else { (shown.as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0) };
+        if self.controls {
+            // a generous strip around the thin bar; a click goes where it is along it
+            ui.hit(Rect::new(SIDE, bar_y - self.size(22.0), width, bar_h + self.size(44.0)), Spot::new(BAR_AREA, 0, 0));
+        }
         ui.gfx.rect(Rect::new(SIDE, bar_y, width, bar_h), bar_h / 2.0, Color(1.0, 1.0, 1.0, 0.3 * k));
         ui.gfx.rect(Rect::new(SIDE, bar_y, (width * share).max(bar_h), bar_h), bar_h / 2.0, Color(0.96, 0.96, 0.97, 0.85 * k));
         let knob_x = SIDE + width * share;
@@ -1009,8 +1135,13 @@ impl PlayerPage {
         }
 
         // the buttons
+        let order = self.order();
         for (control, cx) in self.layout() {
             let focused = self.controls && self.focus == Focus::Button(control);
+            if self.controls && let Some(index) = order.iter().position(|c| *c == control) {
+                let (button, y) = (self.size(BUTTON), self.y(ROW_Y));
+                ui.hit(Rect::new(cx - button / 2.0 - 4.0, y - 4.0, button + 8.0, button + 8.0), Spot::new(BUTTON_AREA, 0, index));
+            }
             let (icon, selected) = match control {
                 Control::Info => (Icon::Info, false),
                 Control::Watched => (Icon::CheckCircle, false),
@@ -1061,6 +1192,7 @@ impl PlayerPage {
         let y = low + (high - low) * self.shown;
         let focused = self.focus == Focus::Skip;
         let r = Rect::new(SCREEN_W - PAD - w, y, w, SKIP_H);
+        ui.hit(r, Spot::new(SKIP_AREA, 0, 0));
         let r = if focused { r.scaled(1.08) } else { r };
         // a soft shadow under it
         for (grow, drop, alpha) in [(6.0, 10.0, 0.08), (3.0, 6.0, 0.10), (0.0, 3.0, 0.12)] {
@@ -1074,43 +1206,81 @@ impl PlayerPage {
         ui.gfx.text(Font::Bold, text_size, x + size + 14.0, r.y + r.h / 2.0 - text_size * 0.62, label, BG.alpha(k), None);
     }
 
-    fn draw_menu(&self, ui: &mut Ui, menu: &Menu) {
+    fn draw_menu(&self, ui: &mut Ui, menu: &Menu, state: &State) {
         let control = match menu.kind {
-            MenuKind::Subtitles => Control::Subtitles,
+            MenuKind::Subtitles | MenuKind::SubtitleSize | MenuKind::SubtitleTiming => Control::Subtitles,
             MenuKind::Audio => Control::Audio,
             MenuKind::Quality => Control::Quality,
         };
+        let title = match menu.kind {
+            MenuKind::SubtitleSize => t("Subtitle size"),
+            MenuKind::SubtitleTiming => t("Subtitle timing"),
+            _ => control.name(false),
+        };
         let cx = self.layout().iter().find(|(c, _)| *c == control).map_or(SCREEN_W - SIDE, |(_, x)| *x);
         let row_h = 60.0;
-        let visible = menu.options.len().min(6);
-        let first = (menu.focus + 1).saturating_sub(visible).min(menu.options.len() - visible);
+        let visible = menu.options.len().min(MENU_LINES);
+        let first = menu.first;
         let labels: Vec<String> = menu.options.iter().map(|value| option_name(menu.kind, value)).collect();
-        let widest = labels.iter().map(|label| ui.gfx.measure(Font::Regular, 27.0, label)).fold(0.0, f32::max);
-        let w = (widest + 110.0).clamp(360.0, 560.0);
+        // the size and timing lines say what they're set to, after the name
+        let value_of = |value: &str| match value {
+            SIZE_LINE => subtitle_sizes().into_iter().find(|(v, _)| *v == state.settings.subtitle_size).map(|(_, label)| label),
+            TIMING_LINE => {
+                let ms = state.settings.subtitle_delay_ms.to_string();
+                subtitle_delays().into_iter().find(|(v, _)| *v == ms).map(|(_, label)| label)
+            }
+            _ => None,
+        };
+        let widest = menu
+            .options
+            .iter()
+            .zip(&labels)
+            .map(|(value, label)| {
+                let after = value_of(value).map_or(0.0, |v| ui.gfx.measure(Font::Regular, 24.0, &v) + 40.0);
+                ui.gfx.measure(Font::Regular, 27.0, label) + after
+            })
+            .fold(0.0, f32::max);
+        let w = (widest + 110.0).clamp(360.0, 640.0);
         let h = 12.0 + 48.0 + visible as f32 * row_h + 12.0;
         let x = (cx - w / 2.0).clamp(PAD, SCREEN_W - PAD - w);
         let panel = Rect::new(x, self.y(ROW_Y) - 20.0 - h, w, h);
+        ui.hit_as(panel, Spot::new(MENU_AREA, 0, usize::MAX), Act::Nothing);
         ui.gfx.rect(Rect::new(panel.x, panel.y + 8.0, panel.w, panel.h), 24.0, Color(0.0, 0.0, 0.0, 0.35));
         ui.gfx.rect(panel.inset(-1.0), 25.0, Color(1.0, 1.0, 1.0, 0.10));
         ui.gfx.rect(panel, 24.0, Color(0.141, 0.141, 0.165, 0.96));
         // the button's name
-        ui.gfx.text(Font::SemiBold, 20.0, panel.x + 30.0, panel.y + 22.0, &control.name(false).to_uppercase(), DIM, None);
+        ui.gfx.text(Font::SemiBold, 20.0, panel.x + 30.0, panel.y + 22.0, &title.to_uppercase(), DIM, None);
         for (slot, index) in (first..first + visible).enumerate() {
             let r = Rect::new(panel.x + 12.0, panel.y + 60.0 + slot as f32 * row_h, panel.w - 24.0, row_h - 4.0);
+            ui.hit(Rect::new(r.x, r.y - 2.0, r.w, row_h), Spot::new(MENU_AREA, 0, index));
             let focused = index == menu.focus;
             if focused {
                 ui.gfx.rect(r, 14.0, TEXT);
             }
             let ink = if focused { BG } else { TEXT };
-            ui.gfx.text(Font::Regular, 27.0, r.x + 18.0, r.y + 12.0, &labels[index], ink, Some(r.w - 70.0));
-            if index == menu.selected {
-                ui.gfx.icon(Icon::Check, r.x + r.w - 44.0, r.y + 16.0, 24.0, ink);
+            let value = &menu.options[index];
+            match value_of(value) {
+                Some(set) => {
+                    let soft = if focused { Color(0.043, 0.043, 0.055, 0.62) } else { MUTED };
+                    let set_w = ui.gfx.measure(Font::Regular, 24.0, &set);
+                    ui.gfx.icon(Icon::ChevronRight, r.x + r.w - 40.0, r.y + 18.0, 20.0, soft);
+                    ui.gfx.text(Font::Regular, 24.0, r.x + r.w - 52.0 - set_w, r.y + 14.0, &set, soft, None);
+                    ui.gfx.text(Font::Regular, 27.0, r.x + 18.0, r.y + 12.0, &labels[index], ink, Some(r.w - 90.0 - set_w));
+                }
+                None => {
+                    ui.gfx.text(Font::Regular, 27.0, r.x + 18.0, r.y + 12.0, &labels[index], ink, Some(r.w - 70.0));
+                    if index == menu.selected {
+                        ui.gfx.icon(Icon::Check, r.x + r.w - 44.0, r.y + 16.0, 24.0, ink);
+                    }
+                }
             }
         }
     }
 
     /// What's playing, in a sheet from the bottom.
     fn draw_info(&self, ui: &mut Ui) {
+        // a click anywhere closes it, as OK does
+        ui.hit_as(Rect::new(0.0, 0.0, SCREEN_W, SCREEN_H), Spot::new(PICTURE_AREA, 0, 1), Act::Press(Key::Ok));
         ui.gfx.rect(Rect::new(0.0, 0.0, SCREEN_W, SCREEN_H), 0.0, Color(0.0, 0.0, 0.0, 0.45));
         let x = PAD * 2.0;
         let width = SCREEN_W - 4.0 * PAD;
@@ -1274,6 +1444,83 @@ impl Page for PlayerPage {
         }
     }
 
+    fn moved(&mut self) -> bool {
+        // the pointer moving is someone using the controls: up they come, and they stay while it moves
+        self.activity = Instant::now();
+        self.last_key = Some(self.activity);
+        let hidden = !self.controls;
+        if self.started && self.failed.is_none() && !self.info {
+            self.show_controls();
+        }
+        hidden && self.controls
+    }
+
+    fn hover(&mut self, spot: Spot) {
+        if self.info {
+            return;
+        }
+        if let Some(menu) = self.menu.as_mut() {
+            if spot.area == MENU_AREA && spot.index < menu.options.len() && menu.focus != spot.index {
+                menu.focus = spot.index;
+                menu.keep_in_view();
+                if matches!(menu.kind, MenuKind::SubtitleSize | MenuKind::SubtitleTiming) {
+                    // as the arrows do: the subtitles show it
+                    let value = menu.options[menu.focus].clone();
+                    match menu.kind {
+                        MenuKind::SubtitleSize => self.subtitle_scale = subtitle_scale_of(&value),
+                        _ => self.subtitle_delay_ms = value.parse().unwrap_or(0),
+                    }
+                }
+            }
+            return;
+        }
+        if !self.controls && spot.area != SKIP_AREA {
+            return;
+        }
+        match spot.area {
+            BUTTON_AREA => {
+                if let Some(control) = self.order().get(spot.index).copied() {
+                    self.set_focus(Focus::Button(control));
+                }
+            }
+            BAR_AREA => self.set_focus(Focus::Bar),
+            SKIP_AREA if self.skip_active.is_some() => self.set_focus(Focus::Skip),
+            _ => {}
+        }
+    }
+
+    fn click(&mut self, spot: Spot, at: (f32, f32), env: &mut Env) -> Option<Nav> {
+        self.activity = Instant::now();
+        self.last_key = Some(self.activity);
+        if self.menu.is_some() && spot.area != MENU_AREA {
+            // beside an open menu: it closes, as Back does (the size and timing go back as they were)
+            self.menu_key(Key::Back, env);
+            if self.menu.is_some() {
+                self.menu_key(Key::Back, env);
+            }
+            return Some(Nav::Stay);
+        }
+        let playback = self.playback.clone().filter(|_| self.started && self.failed.is_none());
+        match spot.area {
+            // the bar: the video goes where the click is along it
+            BAR_AREA => {
+                let playback = playback?;
+                let duration = playback.status().duration;
+                let to = duration.mul_f32(at.0.clamp(0.0, 1.0)).min(duration.saturating_sub(Duration::from_secs(1)));
+                self.jump = None;
+                self.seek_to(&playback, to);
+                Some(Nav::Stay)
+            }
+            // the picture: play/pause (before the picture, or after it stopped, it's OK: try again, resume)
+            PICTURE_AREA => {
+                let playback = playback?;
+                self.toggle(&playback);
+                Some(Nav::Stay)
+            }
+            _ => None,
+        }
+    }
+
     fn key(&mut self, key: Key, env: &mut Env) -> Nav {
         self.activity = Instant::now();
         self.last_key = Some(self.activity);
@@ -1389,7 +1636,9 @@ impl Page for PlayerPage {
         Nav::Stay
     }
 
-    fn draw(&mut self, ui: &mut Ui, _state: &State, _focused: bool) {
+    fn draw(&mut self, ui: &mut Ui, state: &State, _focused: bool) {
+        // under everything: the pointer anywhere brings the controls up, a click there is play/pause
+        ui.hit(Rect::new(0.0, 0.0, SCREEN_W, SCREEN_H), Spot::new(PICTURE_AREA, 0, 0));
         if let Some(at) = self.retry_at
             && Instant::now() >= at
             && platform::foreground()
@@ -1577,7 +1826,7 @@ impl Page for PlayerPage {
             self.draw_skip(ui, event, self.skip_shown);
         }
         if let Some(menu) = &self.menu {
-            self.draw_menu(ui, menu);
+            self.draw_menu(ui, menu, state);
         }
         if self.info {
             self.draw_info(ui);
@@ -1724,7 +1973,12 @@ fn max_height(quality: &str) -> u32 {
 
 /// What a menu calls one of its values, in the interface's language.
 fn option_name(kind: MenuKind, value: &str) -> String {
+    let named = |list: Vec<(String, String)>| list.into_iter().find(|(v, _)| v == value).map_or_else(|| value.to_string(), |(_, l)| l);
     match kind {
+        MenuKind::Subtitles if value == SIZE_LINE => t("Subtitle size").into(),
+        MenuKind::Subtitles if value == TIMING_LINE => t("Subtitle timing").into(),
+        MenuKind::SubtitleSize => named(subtitle_sizes()),
+        MenuKind::SubtitleTiming => named(subtitle_delays()),
         MenuKind::Subtitles if value == "off" => t("Off").into(),
         MenuKind::Subtitles | MenuKind::Audio => language_name(value),
         MenuKind::Quality if value == "adaptive" => t("Auto").into(),
@@ -1785,6 +2039,57 @@ mod tests {
                 _ => None,
             })
             .expect("a Play")
+    }
+
+    #[test]
+    fn subtitle_timing_in_the_player_shows_as_it_moves_and_keeps_only_with_ok() {
+        let (worker, _commands, _events) = Worker::detached();
+        let mut state = state();
+        let mut page = PlayerPage::new(episode("E1"));
+        let mut env = Env { worker: &worker, state: &mut state };
+        page.open_subtitle_menu(MenuKind::SubtitleTiming, env.state);
+        assert_eq!(page.menu.as_ref().unwrap().options[page.menu.as_ref().unwrap().focus], "0", "opens on in sync");
+        page.menu_key(Key::Down, &mut env);
+        assert_eq!(page.subtitle_delay_ms, 100, "the subtitles move as the focus does");
+        assert_eq!(env.state.settings.subtitle_delay_ms, 0, "but nothing's kept yet");
+        page.menu_key(Key::Back, &mut env);
+        assert_eq!(page.subtitle_delay_ms, 0, "Back puts it back");
+        page.open_subtitle_menu(MenuKind::SubtitleTiming, env.state);
+        page.menu_key(Key::Down, &mut env);
+        page.menu_key(Key::Down, &mut env);
+        page.menu_key(Key::Ok, &mut env);
+        assert_eq!((page.subtitle_delay_ms, env.state.settings.subtitle_delay_ms), (200, 200), "OK keeps it, in the settings too");
+        let dir = env.state.settings.path.parent().unwrap().to_path_buf();
+        let saved = crate::app::settings::Settings::load(&dir);
+        assert_eq!(saved.subtitle_delay_ms, 200, "saved for next time");
+    }
+
+    #[test]
+    fn subtitle_size_follows_the_pointer_and_a_click_beside_the_menu_puts_it_back() {
+        let (worker, _commands, _events) = Worker::detached();
+        let mut state = state();
+        let mut page = PlayerPage::new(episode("E1"));
+        let mut env = Env { worker: &worker, state: &mut state };
+        page.open_subtitle_menu(MenuKind::SubtitleSize, env.state);
+        let huge = page.menu.as_ref().unwrap().options.iter().position(|v| v == "huge").unwrap();
+        page.hover(Spot::new(MENU_AREA, 0, huge));
+        assert_eq!(page.subtitle_scale, 1.5, "hovering a size shows it");
+        assert!(page.click(Spot::new(PICTURE_AREA, 0, 0), (0.5, 0.5), &mut env).is_some());
+        assert!(page.menu.is_none(), "a click on the picture closes the menu");
+        assert_eq!(page.subtitle_scale, 1.0, "and the size goes back as it was");
+        assert_eq!(env.state.settings.subtitle_size, "normal");
+    }
+
+    #[test]
+    fn a_menu_under_the_pointer_holds_still() {
+        let mut menu = Menu::new(MenuKind::SubtitleTiming, (0..13).map(|i| i.to_string()).collect(), 12);
+        assert_eq!(menu.first, 7, "the end in view");
+        menu.focus = 8;
+        menu.keep_in_view();
+        assert_eq!(menu.first, 7, "before: the list slid so the focus sat at its bottom, under a still pointer");
+        menu.focus = 3;
+        menu.keep_in_view();
+        assert_eq!(menu.first, 3);
     }
 
     #[test]

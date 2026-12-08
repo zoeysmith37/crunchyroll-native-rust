@@ -6,6 +6,7 @@ use crate::platform::Key;
 
 use super::alert::{Alert, AlertAction};
 use super::i18n::{Text, t};
+use super::pointer::Spot;
 use super::signin::AVATAR_PICTURE;
 use super::theme::*;
 use super::ui::{Look, Ui};
@@ -28,6 +29,16 @@ pub struct ProfilesScreen {
 impl ProfilesScreen {
     pub fn new() -> ProfilesScreen {
         ProfilesScreen { focus: Focus::Avatar(0) }
+    }
+
+    /// The pointer: area 0 the corner buttons, 1 a profile's picture, 2 its pencil, 3 Add.
+    pub fn hover(&mut self, spot: Spot) {
+        self.focus = match spot.area {
+            0 => Focus::Corner(spot.index.min(CORNER.len() - 1)),
+            1 => Focus::Avatar(spot.index),
+            2 => Focus::Pencil(spot.index),
+            _ => Focus::Add,
+        };
     }
 
     pub fn key(&mut self, key: Key, env: &mut Env) -> Nav {
@@ -89,6 +100,7 @@ impl ProfilesScreen {
         for (index, icon) in CORNER.iter().enumerate() {
             let cx = 1872.0 - 32.0 - (CORNER.len() - 1 - index) as f32 * 80.0;
             let focused = self.focus == Focus::Corner(index);
+            ui.hit(Rect::new(cx - 34.0, 72.0 - 34.0, 68.0, 68.0), Spot::new(0, 0, index));
             if focused {
                 let d = 64.0 * 1.06;
                 ui.gfx.rect(Rect::new(cx - d / 2.0, 72.0 - d / 2.0, d, d), d / 2.0, TEXT);
@@ -116,6 +128,7 @@ impl ProfilesScreen {
         for (index, profile) in list.iter().enumerate() {
             let cx = x + column / 2.0;
             let mut r = Rect::new(cx - size / 2.0, avatar_y, size, size);
+            ui.hit(r, Spot::new(1, 0, index));
             let focused = self.focus == Focus::Avatar(index);
             if focused {
                 r = r.scaled(1.08);
@@ -132,6 +145,7 @@ impl ProfilesScreen {
             ui.gfx.text(Font::SemiBold, name_size, name_x, name_y + 4.0, &profile.name, color, Some(column - 80.0));
             let pencil = Look::new(self.focus == Focus::Pencil(index), false);
             let pcx = name_x + name_w + 8.0 + 24.0;
+            ui.hit(Rect::new(pcx - 28.0, name_y - 6.0, 56.0, 56.0), Spot::new(2, 0, index));
             if pencil.focused {
                 ui.gfx.rect(Rect::new(pcx - 24.0, name_y - 2.0, 48.0, 48.0), 24.0, TEXT);
             }
@@ -142,6 +156,7 @@ impl ProfilesScreen {
             let label = t("Add");
             let w = ui.gfx.measure(Font::SemiBold, 23.0, label) + 60.0 + 26.0 + 12.0;
             let y = avatar_y + size + 36.0 + 48.0 + 72.0;
+            ui.hit(Rect::new(960.0 - w / 2.0, y, w, 64.0), Spot::new(3, 0, 0));
             ui.pill_plain(960.0 - w / 2.0, y, 64.0, label, Some(Icon::Plus), 23.0, Look::new(self.focus == Focus::Add, false));
         }
     }

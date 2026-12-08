@@ -117,6 +117,12 @@ impl Page for HomePage {
         }
     }
 
+    fn hover(&mut self, spot: super::pointer::Spot) {
+        if let Some(feed) = self.feed.as_mut() {
+            feed.hover(spot);
+        }
+    }
+
     fn key(&mut self, key: Key, _env: &mut Env) -> Nav {
         self.grab = false;
         let Some(feed) = self.feed.as_mut() else {

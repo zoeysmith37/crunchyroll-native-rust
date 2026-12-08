@@ -232,6 +232,12 @@ cleared once the player reports a position within 3 s of the target, or after 3 
 sent). Holding an arrow doubles the jump every 0.5 s from 5 s, up to 300 s and a tenth of the video (60 s with the
 bar out of view); a new press starts at 5 s.
 
+Size and timing (`subtitle_scale`, `subtitle_delay_ms`, from Settings when the page is shown): the subtitles menu's
+last two lines open **Size** and **Timing** menus over the same button. Moving their focus (keys or pointer) shows
+that choice at once (a preview, not saved); OK saves it to Settings and goes back to the subtitles menu; Back goes
+back without it; a click beside the menu, Left or Right close it without it (**I15**: what's drawn always ends up
+what Settings say, unless a size or timing menu is open).
+
 Invariants: **I10b** a video that stops while playing is picked up again by itself a few times before it asks for
 OK, and never starts playing by itself after stopping while paused; **I11** only the newest request's answer is taken; **I12** leaving cancels whatever is still being
 opened; **I13** an `Adjacent` request is always answered, so `adjacent` never stays set.
@@ -281,6 +287,31 @@ the instance's own thread; callbacks may come from any thread and only queue eve
 
 `Pending{tries} → Ready` on `Image`; `Pending → Failed{at, tries}` on `ImageFailed`; `Failed → Pending` when asked
 again after 2 s · 2^tries, up to 3 tries; `Ready → (evicted)` over the memory budget.
+
+## 12. The pointer (`app/pointer.rs`, `CrunchyApp::handle_input`)
+
+State: `hits.at` (where the pointer is, `None` while hidden), `drawn` (what the last frame could be clicked on: its
+rectangle, who drew it, a `Spot` in their terms, and what a click does), `hovered` (the spot last focused), `led`
+(the pointer moved the focus last), `pressed` (the last OK and whether it was a click).
+
+| From | Input | Guard | To | Effect |
+|---|---|---|---|---|
+| hidden | `Move(x, y)` | | showing | the page's `moved` (the player brings its controls up); hover as below |
+| showing | `Move` onto a spot | not the one hovered, a focusable one, only a dialog's while one is open | showing, `led` | its owner's `hover(spot)`: the focus goes there (onto the bar, `in_bar`; onto the page, off it) |
+| showing | `Click` on a spot | not within 250 ms of a key OK | showing, not `led` | hover, then the page's `click` or else OK; an arrow: the focus goes to the row's spot and the row slides to it |
+| showing | `Click` on nothing | Starting / Sign-in screen | | OK (try again) |
+| showing | key OK | over a spot, not within 250 ms of a click | | as a click there |
+| any | key OK | otherwise | | OK |
+| showing | an arrow key | | hidden, not `led` | the key, as ever |
+| any | `Wheel(n)` | | not `led` | per notch, the page's `wheel` (a grid: a row) or else Down/Up |
+| showing | `Leave` (off the window, or webOS hid the cursor) | | hidden | |
+
+Invariants: **P1** while `led`, no list scrolls to follow the focus (`pointer::follow`), so what's under a still pointer
+doesn't move and focus it something else; any key, the wheel or a click ends it. **P2** OK after the arrows is never a
+click where the pointer was (the arrows hide it). **P3** one press is one OK, even when webOS sends both the button and
+the key. **P4** under a dialog only the dialog's buttons answer the pointer. **P5** an open keyboard, list or menu takes
+the pointer as it takes the keys: hovering elsewhere does nothing, and a click elsewhere closes it (Back). **P6**
+what a clip hides can't be clicked.
 
 ---
 

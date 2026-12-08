@@ -24,10 +24,25 @@ pub enum Key {
     Other(u32),
 }
 
-/// What the platform drives: one call per frame with the keys pressed since the last one.
+/// What came from the remote since the last frame: keys, and the Magic Remote's pointer (in the UI's 1920x1080
+/// coordinates).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Input {
+    Key(Key),
+    /// the pointer is here (it moved, or came onto the screen)
+    Move(f32, f32),
+    /// the pointer's button (OK on the remote while the pointer shows)
+    Click,
+    /// the wheel turned this many notches (down is positive)
+    Wheel(i32),
+    /// the pointer went away (hidden after the remote's arrows, or off the window)
+    Leave,
+}
+
+/// What the platform drives: one call per frame with what the remote did since the last one.
 pub trait App {
     /// Draws a frame. Returns `false` to quit.
-    fn frame(&mut self, gfx: &mut Renderer, keys: &[Key]) -> bool;
+    fn frame(&mut self, gfx: &mut Renderer, input: &[Input]) -> bool;
 }
 
 /// The app's id on the TV (`pkg/appinfo.json`): its data folder, its window and its media pipeline go by it.

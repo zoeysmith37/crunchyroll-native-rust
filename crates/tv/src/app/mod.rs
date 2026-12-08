@@ -15,6 +15,7 @@ mod keyboard;
 mod languages;
 mod music;
 mod player;
+pub mod pointer;
 mod profile_edit;
 mod profiles;
 mod settings;
@@ -32,10 +33,11 @@ use crunchy_core::account::{Profile, Profiles};
 use crunchy_core::model::{Card, Kind};
 
 use crate::gfx::{Font, Rect, Renderer};
-use crate::platform::{self, Key};
+use crate::platform::{self, Input, Key};
 use alert::{Alert, AlertAction, Choice};
 use i18n::Text;
 use images::Images;
+use pointer::{Act, Hit, Hits, Layer, Spot};
 use settings::Settings;
 use theme::*;
 use topbar::{BarNav, Tab, TopBar};
@@ -101,6 +103,21 @@ pub trait Page {
     /// Draws the page. `focused` is false while the top bar has the focus.
     fn draw(&mut self, ui: &mut Ui, state: &State, focused: bool);
     fn key(&mut self, key: Key, env: &mut Env) -> Nav;
+    /// The pointer is on something the page drew with `spot`: the focus goes there.
+    fn hover(&mut self, _spot: Spot) {}
+    /// The pointer moved (anywhere). Returns whether that brought something up (what's under it is looked at again).
+    fn moved(&mut self) -> bool {
+        false
+    }
+    /// A click on something the page drew (after `hover`), `at` where in it (0 to 1 across and down). `None`: the
+    /// click is OK.
+    fn click(&mut self, _spot: Spot, _at: (f32, f32), _env: &mut Env) -> Option<Nav> {
+        None
+    }
+    /// A notch of the wheel. `None`: it's Down (or Up), as the arrows.
+    fn wheel(&mut self, _down: bool, _env: &mut Env) -> Option<Nav> {
+        None
+    }
     fn event(&mut self, _event: &Event, _env: &mut Env) {}
     /// The page became the one shown (to load what it needs the first time).
     fn shown(&mut self, _env: &mut Env) {}
@@ -167,6 +184,13 @@ pub struct CrunchyApp {
     /// when a profile was chosen, to log how long the home's first row took
     profile_at: Option<Instant>,
     frame: u64,
+    /// what can be clicked, as drawn: this frame's being filled, the last one's looked in
+    hits: Hits,
+    drawn: Vec<Hit>,
+    /// what the pointer last focused, so standing still on it doesn't focus it again
+    hovered: Option<(Layer, Spot)>,
+    /// the last OK and whether it came as a click: one press can come as both the pointer's button and the key
+    pressed: Option<(Instant, bool)>,
 }
 
 impl CrunchyApp {
@@ -207,6 +231,10 @@ impl CrunchyApp {
             started: Instant::now(),
             profile_at: None,
             frame: 0,
+            hits: Hits::default(),
+            drawn: Vec::new(),
+            hovered: None,
+            pressed: None,
         };
         #[cfg(not(target_os = "linux"))]
         let app = {
@@ -501,7 +529,192 @@ impl CrunchyApp {
     }
 }
 
+/// One press of OK can arrive both as the pointer's button and as the key: the second within this is the same press.
+const SAME_PRESS: std::time::Duration = std::time::Duration::from_millis(250);
+
 impl CrunchyApp {
+    /// What the remote did. Returns `false` to quit.
+    fn handle_input(&mut self, input: Input, now: Instant) -> bool {
+        match input {
+            Input::Key(key) => {
+                if key == Key::Ok {
+                    let clicked = self.pressed.is_some_and(|(at, click)| click && now.duration_since(at) < SAME_PRESS);
+                    self.pressed = Some((now, false));
+                    if clicked {
+                        return true;
+                    }
+                    // OK while the pointer shows is a click where it is
+                    if let Some((x, y)) = self.hits.at
+                        && pointer::under(&self.drawn, x, y, self.alert.is_some()).is_some()
+                    {
+                        return self.click(x, y);
+                    }
+                } else if matches!(key, Key::Up | Key::Down | Key::Left | Key::Right) {
+                    // the remote's arrows hide the pointer
+                    self.pointer_gone();
+                }
+                pointer::set_led(false);
+                self.handle_key(key)
+            }
+            Input::Move(x, y) => {
+                self.hits.at = Some((x, y));
+                if self.alert.is_none()
+                    && let Some(page) = self.stack.last_mut()
+                    && page.moved()
+                {
+                    self.hovered = None;
+                }
+                self.hover(x, y);
+                true
+            }
+            Input::Click => {
+                let keyed = self.pressed.is_some_and(|(at, click)| !click && now.duration_since(at) < SAME_PRESS);
+                self.pressed = Some((now, true));
+                if keyed {
+                    return true;
+                }
+                match self.hits.at {
+                    Some((x, y)) => self.click(x, y),
+                    None => true,
+                }
+            }
+            Input::Wheel(notches) => {
+                // the wheel moves the focus as the arrows do, and lists follow it
+                pointer::set_led(false);
+                self.hovered = None;
+                let down = notches > 0;
+                for _ in 0..notches.unsigned_abs().min(5) {
+                    if !self.wheel(down) {
+                        return false;
+                    }
+                }
+                true
+            }
+            Input::Leave => {
+                self.pointer_gone();
+                true
+            }
+        }
+    }
+
+    /// A notch of the wheel: the page's own scrolling, else Down or Up. Returns `false` to quit.
+    fn wheel(&mut self, down: bool) -> bool {
+        if self.alert.is_none() {
+            let mut env = Env { worker: &self.worker, state: &mut self.state };
+            let page = match (self.stack.last_mut(), &mut self.screen) {
+                (Some(page), _) => Some(page),
+                (None, Screen::Main(main)) if !main.in_bar => main.pages.get_mut(&main.bar.tab),
+                _ => None,
+            };
+            if let Some(nav) = page.and_then(|page| page.wheel(down, &mut env)) {
+                self.apply(nav);
+                return true;
+            }
+        }
+        self.handle_key(if down { Key::Down } else { Key::Up })
+    }
+
+    fn pointer_gone(&mut self) {
+        self.hits.at = None;
+        self.hovered = None;
+    }
+
+    /// The pointer is at `(x, y)`: whatever it's on takes the focus.
+    fn hover(&mut self, x: f32, y: f32) {
+        let Some(hit) = pointer::under(&self.drawn, x, y, self.alert.is_some()) else {
+            self.hovered = None;
+            return;
+        };
+        if hit.act != Act::Focus || self.hovered == Some((hit.layer, hit.spot)) {
+            return;
+        }
+        self.hovered = Some((hit.layer, hit.spot));
+        pointer::set_led(true);
+        self.focus(hit);
+    }
+
+    /// Moves the focus to what `hit` is.
+    fn focus(&mut self, hit: Hit) {
+        match hit.layer {
+            Layer::Alert => {
+                if let Some(alert) = self.alert.as_mut() {
+                    alert.hover(hit.spot);
+                }
+            }
+            Layer::Bar => {
+                if self.stack.is_empty()
+                    && let Screen::Main(main) = &mut self.screen
+                {
+                    main.in_bar = true;
+                    main.bar.hover(hit.spot);
+                }
+            }
+            Layer::Page => {
+                if let Some(page) = self.stack.last_mut() {
+                    page.hover(hit.spot);
+                } else {
+                    match &mut self.screen {
+                        Screen::Profiles(screen) => screen.hover(hit.spot),
+                        Screen::Main(main) => {
+                            main.in_bar = false;
+                            main.bar.leave();
+                            if let Some(page) = main.pages.get_mut(&main.bar.tab) {
+                                page.hover(hit.spot);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// A click at `(x, y)`. Returns `false` to quit.
+    fn click(&mut self, x: f32, y: f32) -> bool {
+        let Some(hit) = pointer::under(&self.drawn, x, y, self.alert.is_some()) else {
+            // the screens before the catalog have nothing to point at: a click anywhere is OK (try again)
+            if self.alert.is_none()
+                && self.stack.is_empty()
+                && matches!(self.screen, Screen::Starting { .. } | Screen::SignIn { .. })
+            {
+                return self.handle_key(Key::Ok);
+            }
+            return true;
+        };
+        let keep = match hit.act {
+            Act::Nothing => true,
+            Act::Press(key) => self.handle_key(key),
+            Act::Scroll => {
+                self.focus(hit);
+                true
+            }
+            Act::Focus => {
+                self.hovered = Some((hit.layer, hit.spot));
+                self.focus(hit);
+                let at = ((x - hit.rect.x) / hit.rect.w.max(1.0), (y - hit.rect.y) / hit.rect.h.max(1.0));
+                let mut env = Env { worker: &self.worker, state: &mut self.state };
+                let page = match hit.layer {
+                    Layer::Page if self.alert.is_none() => match (self.stack.last_mut(), &mut self.screen) {
+                        (Some(page), _) => Some(page),
+                        (None, Screen::Main(main)) => main.pages.get_mut(&main.bar.tab),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                match page.and_then(|page| page.click(hit.spot, at, &mut env)) {
+                    Some(nav) => {
+                        self.apply(nav);
+                        true
+                    }
+                    None => self.handle_key(Key::Ok),
+                }
+            }
+        };
+        // what was clicked may have moved the focus: lists catch up with it
+        pointer::set_led(false);
+        keep
+    }
+
     /// What happens each frame before the keys: the worker's answers, and a start that's due to go again.
     fn tick(&mut self, now: Instant) {
         while let Ok(event) = self.worker.events.try_recv() {
@@ -545,7 +758,7 @@ fn new_page(tab: Tab) -> Box<dyn Page> {
 }
 
 impl platform::App for CrunchyApp {
-    fn frame(&mut self, gfx: &mut Renderer, keys: &[Key]) -> bool {
+    fn frame(&mut self, gfx: &mut Renderer, input: &[Input]) -> bool {
         let now = Instant::now();
         let dt = (now - self.last).as_secs_f32().min(0.1);
         self.last = now;
@@ -559,8 +772,8 @@ impl platform::App for CrunchyApp {
         self.frame += 1;
         self.images.next_frame(gfx);
         self.tick(now);
-        for key in keys {
-            if !self.handle_key(*key) {
+        for input in input {
+            if !self.handle_input(*input, now) {
                 return false;
             }
         }
@@ -574,7 +787,8 @@ impl platform::App for CrunchyApp {
         gfx.begin(if video { crate::gfx::Color(0.0, 0.0, 0.0, 0.0) } else { BG });
         let t = (now - self.started).as_secs_f32();
         let premium = self.state.account.premium;
-        let mut ui = Ui { gfx, images: &mut self.images, worker: &self.worker, dt, t, premium };
+        self.drawn = self.hits.take();
+        let mut ui = Ui { gfx, images: &mut self.images, worker: &self.worker, dt, t, premium, hits: &mut self.hits };
         if let Some(page) = self.stack.last_mut() {
             page.draw(&mut ui, &self.state, self.alert.is_none());
         } else {
@@ -597,11 +811,14 @@ impl platform::App for CrunchyApp {
                     if let Some(page) = main.pages.get_mut(&tab) {
                         page.draw(&mut ui, &self.state, !main.in_bar && self.alert.is_none());
                     }
+                    ui.hits.layer = Layer::Bar;
                     main.bar.draw(&mut ui, &self.state, main.in_bar && self.alert.is_none());
+                    ui.hits.layer = Layer::Page;
                 }
             }
         }
         if let Some(alert) = &self.alert {
+            ui.hits.layer = Layer::Alert;
             alert.draw(&mut ui);
         }
         if let Some((message, at)) = &self.message {
@@ -666,6 +883,76 @@ mod tests {
             list: ids.iter().map(|id| Profile { id: id.to_string(), ..Default::default() }).collect(),
             ..Default::default()
         }
+    }
+
+    fn hit(x: f32, layer: Layer, spot: Spot) -> Hit {
+        Hit { rect: Rect::new(x, 0.0, 100.0, 100.0), layer, spot, act: Act::Focus }
+    }
+
+    #[test]
+    fn the_pointer_focuses_what_its_on_and_a_click_is_ok_there() {
+        let (mut app, mut commands, events) = app();
+        events.send(Event::Profiles(profiles(&["a", "b"]))).unwrap();
+        app.tick(Instant::now());
+        sent(&mut commands);
+        // what the profiles screen drew: the two pictures (area 1)
+        app.drawn = vec![hit(0.0, Layer::Page, Spot::new(1, 0, 0)), hit(200.0, Layer::Page, Spot::new(1, 0, 1))];
+        let now = Instant::now();
+        assert!(app.handle_input(Input::Move(250.0, 50.0), now));
+        assert!(pointer::led(), "lists hold still while the pointer leads");
+        assert!(app.handle_input(Input::Click, now));
+        assert!(matches!(&app.screen, Screen::Switching(id) if id == "b"), "the one under the pointer, not the first");
+        assert!(!pointer::led(), "after a click, lists catch up with the focus");
+    }
+
+    #[test]
+    fn after_the_arrows_ok_is_the_focus_not_where_the_pointer_was() {
+        let (mut app, mut commands, events) = app();
+        events.send(Event::Profiles(profiles(&["a", "b"]))).unwrap();
+        app.tick(Instant::now());
+        sent(&mut commands);
+        app.drawn = vec![hit(0.0, Layer::Page, Spot::new(1, 0, 0)), hit(200.0, Layer::Page, Spot::new(1, 0, 1))];
+        let now = Instant::now();
+        app.handle_input(Input::Move(250.0, 50.0), now);
+        // the remote's arrows hide the pointer: OK is a key again, on what the arrows reached
+        app.handle_input(Input::Key(Key::Left), now);
+        app.handle_input(Input::Key(Key::Ok), now);
+        assert!(matches!(&app.screen, Screen::Switching(id) if id == "a"));
+    }
+
+    #[test]
+    fn one_press_that_comes_as_a_click_and_as_ok_counts_once() {
+        let (mut app, mut commands, events) = app();
+        sent(&mut commands);
+        events.send(Event::StartFailed(Text::Plain("dns".into()))).unwrap();
+        let now = Instant::now();
+        app.tick(now);
+        // nothing drawn to point at: a click is OK (try again)
+        app.hits.at = Some((10.0, 10.0));
+        app.handle_input(Input::Click, now);
+        assert!(matches!(sent(&mut commands)[..], [Command::Start]));
+        app.handle_input(Input::Key(Key::Ok), now + std::time::Duration::from_millis(40));
+        assert!(sent(&mut commands).is_empty(), "the key half of the same press");
+        app.handle_input(Input::Key(Key::Ok), now + std::time::Duration::from_millis(600));
+        assert!(matches!(sent(&mut commands)[..], [Command::Start]), "a press of its own later");
+    }
+
+    #[test]
+    fn under_a_dialog_only_its_buttons_answer_the_pointer() {
+        let (mut app, mut commands, events) = app();
+        events.send(Event::Profiles(profiles(&["a", "b"]))).unwrap();
+        app.tick(Instant::now());
+        sent(&mut commands);
+        app.alert = Some(Alert::new(Text::Key("Exit the app?"), None, AlertAction::Quit));
+        app.drawn = vec![hit(200.0, Layer::Page, Spot::new(1, 0, 1)), hit(0.0, Layer::Alert, Spot::new(0, 0, 0))];
+        let now = Instant::now();
+        assert!(app.handle_input(Input::Move(250.0, 50.0), now));
+        assert!(app.handle_input(Input::Click, now), "a click on the profile behind doesn't reach it");
+        assert!(matches!(app.screen, Screen::Profiles(_)));
+        assert!(app.alert.is_some());
+        app.handle_input(Input::Move(50.0, 50.0), now);
+        assert!(app.handle_input(Input::Click, now), "Cancel under the pointer");
+        assert!(app.alert.is_none(), "cancelled, not quit");
     }
 
     #[test]

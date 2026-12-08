@@ -5,7 +5,12 @@ use crate::gfx::{Color, Font, Icon, Rect, Renderer};
 use crate::platform::Key;
 
 use super::i18n::t;
+use super::pointer::Spot;
 use super::theme::*;
+use super::ui::Ui;
+
+/// The pointer's area for a key (`row`, `index` the key in it).
+pub const KEY_AREA: u8 = 30;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Cap {
@@ -125,6 +130,36 @@ impl Keyboard {
             Key::Other(_) => {}
         }
         Outcome::None
+    }
+
+    /// The pointer is on a key.
+    pub fn hover(&mut self, spot: Spot) {
+        let layout = rows(self.symbols);
+        if let Some(row) = layout.get(spot.row)
+            && spot.index < row.len()
+        {
+            self.row = spot.row;
+            self.col = spot.index;
+        }
+    }
+
+    /// The keyboard where it's drawn, its keys clickable.
+    pub fn draw_in(&self, ui: &mut Ui, x: f32, y: f32) {
+        // the panel itself takes clicks, so one between keys doesn't fall through to what's under it
+        ui.hit_as(Rect::new(x, y, Self::width(), HEIGHT), Spot::new(KEY_AREA, usize::MAX, 0), super::pointer::Act::Nothing);
+        for (r, row) in rows(self.symbols).iter().enumerate() {
+            for (c, (_, span)) in row.iter().enumerate() {
+                let start = column_start(row, c) as f32;
+                let key = Rect::new(
+                    x + 28.0 + start * (KEY_W + GAP) - GAP / 2.0,
+                    y + 28.0 + r as f32 * (KEY_H + GAP) - GAP / 2.0,
+                    *span as f32 * KEY_W + *span as f32 * GAP,
+                    KEY_H + GAP,
+                );
+                ui.hit(key, Spot::new(KEY_AREA, r, c));
+            }
+        }
+        self.draw(ui.gfx, x, y, true);
     }
 
     /// Keeps the focus over the same spot when moving to a row with different spans.

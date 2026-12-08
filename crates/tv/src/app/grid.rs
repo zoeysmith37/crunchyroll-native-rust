@@ -11,8 +11,10 @@ use crunchy_core::model::{Card, Kind};
 use crate::gfx::{Color, Font, Icon, Rect};
 use crate::platform::Key;
 
-use super::controls::{DropNav, Dropdown, FieldNav, PillRow, SearchField};
+use super::controls::{DROPDOWN_AREA, DropNav, Dropdown, FIELD_AREA, FieldNav, OPTION_AREA, PILL_AREA, PillRow, SearchField};
 use super::i18n::{Text, t};
+use super::keyboard::KEY_AREA;
+use super::pointer::{self, Spot};
 use super::theme::*;
 use super::topbar::{Tab, local_date, parse_iso, short_datetime};
 use super::ui::{CARD_PICTURE, HeroSize, HeroView, Look, Ui};
@@ -28,6 +30,9 @@ const ART_H: f32 = 236.0;
 const LIFT: f32 = 24.0;
 
 static NEXT_KEY: AtomicU64 = AtomicU64::new(1);
+
+/// The pointer's area for the simulcast's previous and next season buttons (`index` their place in the header).
+const SEASON_AREA: u8 = 40;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Subtitle {
@@ -59,7 +64,12 @@ pub struct CardGrid {
     failed: bool,
     /// the first page arrived since the last reset
     pub arrived: bool,
+    /// rows in full view, as last drawn
+    visible_rows: usize,
 }
+
+/// The pointer's area for a grid's card.
+pub const CARD_AREA: u8 = 10;
 
 impl CardGrid {
     pub fn new(query: Query, subtitle: Subtitle, by_date: bool) -> CardGrid {
@@ -75,7 +85,40 @@ impl CardGrid {
             by_date,
             failed: false,
             arrived: false,
+            visible_rows: 1,
         }
+    }
+
+    /// The pointer is on a card.
+    pub fn hover(&mut self, index: usize) {
+        if index < self.len() {
+            self.focus = index;
+        }
+    }
+
+    /// The wheel: a row further each notch, the focus on the row that comes into view (in the same column).
+    /// `None` going up from the top: the wheel is Up there.
+    pub fn wheel(&mut self, down: bool) -> Option<GridNav> {
+        let len = self.len();
+        if len == 0 {
+            return None;
+        }
+        let visible = self.visible_rows.max(1);
+        let first = (self.scroll / CELL_H).round() as usize;
+        let last_row = (len - 1) / COLS;
+        let row = if down {
+            (first + visible).min(last_row)
+        } else if first == 0 {
+            if self.focus < COLS {
+                return None;
+            }
+            0
+        } else {
+            // the focus stays on the bottom row in view, so the view starts a row higher
+            first - 1 + visible - 1
+        };
+        self.focus = (row * COLS + self.focus % COLS).min(len - 1);
+        Some(GridNav::Stay)
     }
 
     /// Starts over with another query.
@@ -208,9 +251,10 @@ impl CardGrid {
         self.focus = self.focus.min(len - 1);
         let height = bottom - top;
         let visible_rows = ((height - LIFT) / CELL_H).floor().max(1.0) as usize;
+        self.visible_rows = visible_rows;
         let focus_row = self.focus / COLS;
         let target = focus_row.saturating_sub(visible_rows.saturating_sub(1)) as f32 * CELL_H;
-        self.scroll = approach(self.scroll, target, ui.dt, 14.0);
+        self.scroll = approach(self.scroll, pointer::follow(self.scroll, target), ui.dt, 14.0);
         let first_row = (self.scroll / CELL_H).floor() as usize;
         ui.gfx.clip(Some(Rect::new(0.0, top, 1920.0, height)));
         for row in first_row..=(first_row + visible_rows + 1) {
@@ -221,6 +265,7 @@ impl CardGrid {
                 }
                 let x = 48.0 + col as f32 * CELL_W;
                 let y = top + LIFT + row as f32 * CELL_H - self.scroll;
+                ui.hit(Rect::new(x, y, ART_W, CELL_H - 24.0), Spot::new(CARD_AREA, 0, index));
                 match self.slots.get(index).and_then(|slot| slot.as_ref()) {
                     Some(card) => {
                         let subtitle = match self.subtitle {
@@ -464,6 +509,55 @@ impl Page for GridPage {
         false
     }
 
+    fn hover(&mut self, spot: Spot) {
+        self.grab = false;
+        // an open keyboard or list takes the pointer as it takes the keys
+        if self.field.keyboard.is_some() {
+            if spot.area == KEY_AREA {
+                self.field.hover(spot);
+            }
+            return;
+        }
+        if self.sort.open.is_some() || self.audio.open.is_some() {
+            if spot.area == OPTION_AREA {
+                let open = if spot.row == 0 { &mut self.sort } else { &mut self.audio };
+                open.hover(spot.index);
+            }
+            return;
+        }
+        // the header's controls by position: catalog field, Orden, Presentación; simulcast Orden, Presentación,
+        // previous, next
+        let offset = if self.kind == Kind2::Catalog { 0 } else { 1 };
+        match spot.area {
+            CARD_AREA => {
+                self.zone = Zone::Grid;
+                self.grid.hover(spot.index);
+            }
+            FIELD_AREA => self.zone = Zone::Header(0),
+            DROPDOWN_AREA => self.zone = Zone::Header(spot.row + 1 - offset),
+            SEASON_AREA => self.zone = Zone::Header(spot.index),
+            PILL_AREA => {
+                self.zone = Zone::Pills;
+                self.pills.hover(spot.index);
+            }
+            _ => {}
+        }
+    }
+
+    fn click(&mut self, spot: Spot, _at: (f32, f32), env: &mut Env) -> Option<Nav> {
+        // a click away from an open keyboard or list closes it (as Back does)
+        let keyboard = self.field.keyboard.is_some() && spot.area != KEY_AREA;
+        let list = (self.sort.open.is_some() || self.audio.open.is_some()) && spot.area != OPTION_AREA;
+        (keyboard || list).then(|| self.key(Key::Back, env))
+    }
+
+    fn wheel(&mut self, down: bool, _env: &mut Env) -> Option<Nav> {
+        if self.zone != Zone::Grid || self.field.keyboard.is_some() || self.sort.open.is_some() || self.audio.open.is_some() {
+            return None;
+        }
+        self.grid.wheel(down).map(|_| Nav::Stay)
+    }
+
     fn key(&mut self, key: Key, env: &mut Env) -> Nav {
         self.grab = false;
         // an open keyboard or dropdown takes every key
@@ -574,9 +668,9 @@ impl Page for GridPage {
                 let focus = |i| focused && self.zone == Zone::Header(i);
                 self.field.draw(ui, 48.0, header_y, focus(0));
                 let sort_x = 48.0 + 720.0 + 24.0;
-                self.sort.draw(ui, sort_x, header_y + 2.0, focus(1));
+                self.sort.draw(ui, sort_x, header_y + 2.0, focus(1), 0);
                 let audio_x = sort_x + 300.0 + 16.0;
-                self.audio.draw(ui, audio_x, header_y + 2.0, focus(2));
+                self.audio.draw(ui, audio_x, header_y + 2.0, focus(2), 1);
                 drop_lists.push((&self.sort, sort_x));
                 drop_lists.push((&self.audio, audio_x));
                 self.pills.draw(ui, 48.0, 232.0, 1824.0, focused && self.zone == Zone::Pills);
@@ -584,10 +678,10 @@ impl Page for GridPage {
             Kind2::Simulcast => {
                 let focus = |i| focused && self.zone == Zone::Header(i);
                 let mut x = 48.0;
-                self.sort.draw(ui, x, header_y + 2.0, focus(0));
+                self.sort.draw(ui, x, header_y + 2.0, focus(0), 0);
                 drop_lists.push((&self.sort, x));
                 x += 300.0 + 16.0;
-                self.audio.draw(ui, x, header_y + 2.0, focus(1));
+                self.audio.draw(ui, x, header_y + 2.0, focus(1), 1);
                 drop_lists.push((&self.audio, x));
                 x += 300.0 + 16.0;
                 let cy = 136.0 + 36.0;
@@ -595,12 +689,14 @@ impl Page for GridPage {
                 let newer = self.season > 0;
                 if older {
                     ui.circle_button(x + 24.0, cy, 48.0, Icon::Back, Look::new(focus(2), false));
+                    ui.hit(Rect::new(x, cy - 28.0, 48.0, 56.0), Spot::new(SEASON_AREA, 0, 2));
                 }
                 x += 48.0 + 16.0;
                 let title = self.seasons.get(self.season).map(|s| s.title.as_str()).unwrap_or(t("Simulcast"));
                 x += ui.gfx.text(Font::SemiBold, 28.0, x, cy - 18.0, title, TEXT, Some(600.0)) + 16.0;
                 if newer {
                     ui.circle_button(x + 24.0, cy, 48.0, Icon::ChevronRight, Look::new(focus(3), false));
+                    ui.hit(Rect::new(x, cy - 28.0, 48.0, 56.0), Spot::new(SEASON_AREA, 0, 3));
                 }
             }
             Kind2::MyList => self.draw_banner(ui, state),
@@ -608,8 +704,8 @@ impl Page for GridPage {
         let top = self.grid_top();
         let fades = self.kind != Kind2::MyList;
         self.grid.draw(ui, top, 1056.0, focused && self.zone == Zone::Grid, fades);
-        for (dropdown, x) in drop_lists {
-            dropdown.draw_list(ui, x, header_y + 2.0);
+        for (which, (dropdown, x)) in drop_lists.into_iter().enumerate() {
+            dropdown.draw_list(ui, x, header_y + 2.0, which);
         }
         self.field.draw_keyboard(ui);
     }
@@ -644,5 +740,43 @@ impl GridPage {
             ui.picture(card.backdrop.as_deref().or(card.image.as_deref()), poster, RADIUS, 1.0, 900);
         }
         let _ = Kind::Series;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::worker::Worker;
+    use crunchy_core::content::Page as CardPage;
+
+    fn grid(cards: usize) -> CardGrid {
+        let (worker, _commands, _events) = Worker::detached();
+        let mut grid = CardGrid::new(Query::MyList, Subtitle::Facts, false);
+        let cards: Vec<Card> = (0..cards).map(|i| Card { id: format!("c{i}"), ..Default::default() }).collect();
+        let total = cards.len();
+        grid.event(&Event::Grid { key: grid.key, start: 0, page: CardPage { cards, total } }, &worker);
+        grid.visible_rows = 2;
+        grid
+    }
+
+    #[test]
+    fn the_wheel_brings_a_row_into_view_a_notch() {
+        let mut grid = grid(20);
+        assert_eq!(grid.len(), 20);
+        grid.hover(1);
+        assert!(grid.wheel(true).is_some());
+        assert_eq!(grid.focus, 9, "the row just out of view, same column");
+        grid.scroll = CELL_H;
+        assert!(grid.wheel(true).is_some());
+        assert_eq!(grid.focus, 13);
+        grid.scroll = 2.0 * CELL_H;
+        assert!(grid.wheel(false).is_some());
+        assert_eq!(grid.focus, 9, "up: the view starts a row higher, the focus on its bottom row");
+        grid.scroll = 0.0;
+        grid.focus = 1;
+        assert!(grid.wheel(false).is_none(), "at the top it's Up (to the header)");
+        assert!(grid.wheel(true).is_some());
+        grid.hover(99);
+        assert_eq!(grid.focus, 9, "a card that isn't there isn't focused");
     }
 }
