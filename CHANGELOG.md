@@ -1,5 +1,38 @@
 # Changelog
 
+## 1.0.5 — 2026-12-08
+
+### Fixed
+
+- **Video plays on newer TVs (webOS 23 and later).** Those TVs don't have `libwvcdm_shared.so`, the Widevine
+  library the player was built on, so every episode failed with `dlopen libwvcdm_shared.so: cannot open shared
+  object file`. They have `libwidevine-wrapper.so` instead: the same Chromium CDM interface 10 (the same entry points
+  and classes) in front of LG's Widevine service. The player now uses whichever of the two the TV has, the old one
+  first, and drives the wrapper the way Kodi and the webOS 25 DRM bridge do: hardware-secure codecs asked for, and the
+  media pipeline told about the secure video path (`svpVersion` 40, `drm.type` `WIDEVINE_MODULAR`). webOS 5–22 TVs
+  are driven exactly as before.
+- **Each sample tells the CDM whether it's audio or video.** LG's `Decrypt` takes the stream type as a third
+  argument (it's in the function's mangled name in both libraries), and it decides what comes back: video
+  serialized for the secure video path, audio decrypted. It was never passed, so the CDM read whatever happened to be
+  in the register.
+
+### Changed
+
+- Every call into the CDM runs on one thread of its own, as in Chromium (the wrapper keeps luna and socket state of
+  its own between calls). Timers and the output protection answer come back as calls of their own on it.
+- A Widevine library is probed before it's loaded for good, so one of the wrong kind (say a leftover symlink to
+  `libwidevine_ce_cdm_shared.so`) is skipped instead of lending its symbols to the right one.
+- When LG's wrapper isn't allowed to register on the luna bus under its own name
+  (`com.webos.widevine-wrapper.…`), it's registered anonymously instead (`src/luna.rs` in the app).
+
+### Added
+
+- **`drm.json`** in the app's data folder overrides the library and the secure video path settings, to try things
+  on a TV without rebuilding (see the README's "Newer TVs" section). The log says which library was loaded, its
+  version and the settings in use.
+- `tools/test-fake-cdm.sh`: the CDM host tested against a stand-in for LG's library on a computer (threads, callbacks,
+  timers, promises, the stream type).
+
 ## 1.0.4 — 2026-11-16
 
 ### Fixed

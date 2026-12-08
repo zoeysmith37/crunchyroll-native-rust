@@ -1,14 +1,29 @@
-//! Widevine through the TV's own library CDM, the one its Chromium loads for EME: `libwvcdm_shared.so`, LG's build of
-//! Chromium's CDM interface 10 (`media/cdm/api/content_decryption_module.h`). We play Chromium's part, the host:
-//! the C++ classes the CDM calls back into are laid out here by hand (an object is a pointer to a table of
-//! functions, in declaration order, then the two destructors).
+//! Widevine through the TV's own library CDM, the one its web engine loads for EME: LG's build of Chromium's CDM
+//! interface 10 (`media/cdm/api/content_decryption_module.h`). We play Chromium's part, the host: the C++ classes the
+//! CDM calls back into are laid out here by hand (an object is a pointer to a table of functions, in declaration
+//! order, then the two destructors).
 //!
-//! On this TV `Decrypt` doesn't hand back clear samples: it serializes the encrypted one with its key and IVs for the
-//! secure video path (`libsvp_inband_serializer`), and the media pipeline decrypts it inside the TEE.
+//! The library has two names, depending on the firmware ([`Backend`]):
+//! - `libwvcdm_shared.so` (webOS 5 to 22: 15.1–16.4, on top of `libwidevine_ce_cdm_shared.so`), what this app was
+//!   built on (webOS 6.5).
+//! - `libwidevine-wrapper.so` (webOS 23 and later, `lib32-widevine-service`): the same interface and entry points
+//!   (`InitializeCdmModule_10`, `CreateCdmInstance`, `GetCdmVersion`), but the CDM itself lives in the Widevine
+//!   service (`com.webos.service.widevine`) and the wrapper talks to it over luna and a socket. Newer TVs only have
+//!   this one and `libwidevine_ce_cdm_shared.so`, which is the raw CE CDM (`widevine::Cdm`, a different API).
+//!   Kodi's inputstream.adaptive loads the same two files in the same way on webOS.
+//!
+//! `Decrypt` doesn't hand back clear video: it serializes the encrypted sample with its key and IVs for the secure
+//! video path (`libsvp_inband_serializer`, an `ibpi` record), and the media pipeline decrypts it inside the TEE.
+//! Audio comes back clear. Which of the two it does depends on the stream type passed with each sample.
+//!
+//! Every call into the CDM runs on one thread of its own (as in Chromium), which matters for the wrapper: it keeps
+//! luna and socket state of its own between calls.
 
 use std::collections::VecDeque;
 use std::ffi::{CStr, c_char, c_void};
+use std::sync::mpsc::{Sender, channel, sync_channel};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread::ThreadId;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -16,10 +31,127 @@ use anyhow::{Context, Result, anyhow, bail};
 use crate::Subsample;
 use crate::dl::Library;
 
-const LIBRARY: &str = "libwvcdm_shared.so";
+/// webOS 5–22: LG's Chromium CDM adapter.
+const LEGACY_LIBRARIES: &[&str] = &["libwvcdm_shared.so", "/usr/lib/libwvcdm_shared.so"];
+/// webOS 23 on: the same interface in front of the Widevine service.
+const WRAPPER_LIBRARIES: &[&str] = &[
+    "libwidevine-wrapper.so.1",
+    "libwidevine-wrapper.so",
+    "/usr/lib/libwidevine-wrapper.so.1",
+    "/usr/lib/libwidevine-wrapper.so",
+];
 const KEY_SYSTEM: &str = "com.widevine.alpha";
 const INTERFACE: i32 = 10;
-const TIMEOUT: Duration = Duration::from_secs(10);
+/// The wrapper answers through LG's Widevine service, over luna: a little more time than the in-process library needs.
+const TIMEOUT: Duration = Duration::from_secs(15);
+/// Initializing goes through luna to the Widevine service with the wrapper, which may have to be started first.
+const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Starfish's secure video path version for webOS 5 and later (what Kodi and LG's Chromium send).
+const SVP_VERSION_40: u32 = 40;
+
+/// Which of the TV's Widevine libraries is in use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backend {
+    /// `libwvcdm_shared.so`
+    Legacy,
+    /// `libwidevine-wrapper.so`
+    Wrapper,
+}
+
+impl Backend {
+    fn from_path(path: &str) -> Backend {
+        if path.contains("wrapper") { Backend::Wrapper } else { Backend::Legacy }
+    }
+
+    pub fn describe(self) -> &'static str {
+        match self {
+            Backend::Legacy => "libwvcdm_shared (webOS 5–22)",
+            Backend::Wrapper => "libwidevine-wrapper (webOS 23+)",
+        }
+    }
+
+    /// Whether the CDM is asked for hardware-secure codecs. The legacy library is driven exactly as it was when this
+    /// app was built (the TV's Chromium does the same); the wrapper the way Kodi and the webOS 25 DRM bridge drive it.
+    fn hardware_secure_codecs(self) -> bool {
+        self == Backend::Wrapper
+    }
+
+    /// What the media pipeline's load payload says about the samples.
+    fn pipeline(self) -> PipelineDrm {
+        match self {
+            Backend::Legacy => PipelineDrm::default(),
+            Backend::Wrapper => {
+                PipelineDrm { svp_version: Some(SVP_VERSION_40), drm_type: Some("WIDEVINE_MODULAR".to_string()) }
+            }
+        }
+    }
+}
+
+/// The secure video path fields of Starfish's load payload (`externalStreamingInfo.svpVersion`, `drm.type`); `None`
+/// leaves a field out.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PipelineDrm {
+    pub svp_version: Option<u32>,
+    pub drm_type: Option<String>,
+}
+
+/// Overrides for what [`Backend`] picks, for trying things on a TV without rebuilding: `drm.json` in the app's data
+/// folder (see [`Config::from_json`]), read once at start.
+#[derive(Clone, Debug, Default)]
+pub struct Config {
+    /// a library to load instead of looking for the two known ones (a name or a path)
+    pub library: Option<String>,
+    pub hardware_secure_codecs: Option<bool>,
+    /// 0 leaves `svpVersion` out of the load payload
+    pub svp_version: Option<u32>,
+    /// an empty one leaves `drm` out of the load payload
+    pub drm_type: Option<String>,
+}
+
+impl Config {
+    /// `{"library": "libwidevine-wrapper.so", "hardwareSecureCodecs": true, "svpVersion": 40, "drmType":
+    /// "WIDEVINE_MODULAR"}`, every key optional (`CRUNCHY_CDM_LIBRARY` in the environment also sets the library).
+    pub fn from_json(json: &serde_json::Value) -> Config {
+        let text = |key: &str| json.get(key).and_then(|value| value.as_str()).map(String::from);
+        Config {
+            library: text("library").filter(|library| !library.is_empty()),
+            hardware_secure_codecs: json.get("hardwareSecureCodecs").and_then(|value| value.as_bool()),
+            svp_version: json.get("svpVersion").and_then(|value| value.as_u64()).map(|value| value as u32),
+            drm_type: text("drmType"),
+        }
+    }
+
+    /// Reads `path` if it's there; a file that doesn't parse is reported and ignored.
+    pub fn from_file(path: &std::path::Path) -> Option<Config> {
+        let bytes = std::fs::read(path).ok()?;
+        match serde_json::from_slice::<serde_json::Value>(&bytes) {
+            Ok(json) => Some(Config::from_json(&json)),
+            Err(error) => {
+                eprintln!("cdm: {} isn't valid JSON ({error}); ignored", path.display());
+                None
+            }
+        }
+    }
+}
+
+static CONFIG: OnceLock<Config> = OnceLock::new();
+
+/// Sets the overrides (once, before the first playback); later calls are ignored.
+pub fn configure(config: Config) {
+    if config.library.is_some()
+        || config.hardware_secure_codecs.is_some()
+        || config.svp_version.is_some()
+        || config.drm_type.is_some()
+    {
+        eprintln!("cdm: overrides {config:?}");
+    }
+    let _ = CONFIG.set(config);
+}
+
+fn config() -> &'static Config {
+    CONFIG.get_or_init(Config::default)
+}
 
 // cdm::Status
 const SUCCESS: u32 = 0;
@@ -30,6 +162,11 @@ const INIT_DATA_CENC: u32 = 0;
 // cdm::QueryResult, cdm::OutputLinkTypes
 const QUERY_SUCCEEDED: u32 = 0;
 const LINK_INTERNAL: u32 = 1 << 1;
+// cdm::MessageType
+const MESSAGE_INDIVIDUALIZATION: u32 = 3;
+// cdm::StreamType
+const STREAM_AUDIO: u32 = 0;
+const STREAM_VIDEO: u32 = 1;
 
 /// How the samples are encrypted (`schm` in the init segment).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +189,8 @@ pub struct Encrypted<'a> {
     /// `cbcs` only: encrypted and skipped 16-byte blocks
     pub pattern: (u32, u32),
     pub timestamp_us: i64,
+    /// video (serialized for the secure path) or audio (decrypted)
+    pub video: bool,
 }
 
 /// A key the license holds and whether it can be used (cdm::KeyStatus: 0 usable, 3 output restricted…).
@@ -75,30 +214,62 @@ unsafe impl Send for Widevine {}
 impl Widevine {
     pub fn new() -> Result<Widevine> {
         let module = module()?;
-        let shared = Arc::new(Shared::default());
+        let shared = Shared::new()?;
         let host = Box::into_raw(Box::new(Host { vtable: &HOST_VTABLE, shared: shared.clone() }));
-        let key_system = KEY_SYSTEM.as_bytes();
-        let cdm = unsafe {
-            (module.create)(INTERFACE, key_system.as_ptr().cast(), key_system.len() as u32, host_for_version, host.cast())
-        };
+        let host_address = host as usize;
+        // created on the CDM's thread, like every later call
+        let created = shared.run(move || {
+            let key_system = KEY_SYSTEM.as_bytes();
+            let cdm = unsafe {
+                (module.create)(
+                    INTERFACE,
+                    key_system.as_ptr().cast(),
+                    key_system.len() as u32,
+                    host_for_version,
+                    host_address as *mut c_void,
+                )
+            };
+            cdm as usize
+        });
+        let cdm = created.unwrap_or(0) as *mut CdmObject;
         if cdm.is_null() {
+            shared.stop();
             unsafe { drop(Box::from_raw(host)) };
-            bail!("CreateCdmInstance refused {KEY_SYSTEM}");
+            bail!("CreateCdmInstance refused {KEY_SYSTEM} ({})", module.backend.describe());
         }
-        *shared.cdm.lock().unwrap() = Cdm(cdm.cast());
+        *shared.cdm.lock().unwrap() = Cdm(cdm);
         let widevine = Widevine { shared, host, session: None, next_promise: 1 };
-        // as the TV's Chromium does: no distinctive identifier, no persistent state, no hardware-secure codecs
-        widevine.shared.with_cdm(|cdm| unsafe { ((*(*cdm).vtable).initialize)(cdm, false, false, false) });
-        match widevine.shared.wait(|event| matches!(event, Event::Initialized(_)))? {
+        // no distinctive identifier, no persistent state; hardware-secure codecs as the backend wants them
+        let secure = config().hardware_secure_codecs.unwrap_or(module.backend.hardware_secure_codecs());
+        eprintln!("cdm: {} {}, hardware-secure codecs {secure}", module.backend.describe(), module.version_text());
+        widevine.shared.with_cdm(move |cdm| unsafe { ((*(*cdm).vtable).initialize)(cdm, false, false, secure) });
+        match widevine.shared.wait_for(|event| matches!(event, Event::Initialized(_)), INITIALIZE_TIMEOUT)? {
             Event::Initialized(true) => Ok(widevine),
-            _ => bail!("the CDM failed to initialize"),
+            _ => bail!("the CDM failed to initialize ({})", module.backend.describe()),
         }
     }
 
     /// The library's own version string.
     pub fn version() -> Result<String> {
-        let module = module()?;
-        Ok(unsafe { CStr::from_ptr((module.version)()) }.to_string_lossy().into_owned())
+        Ok(module()?.version_text())
+    }
+
+    /// The library in use (once one was loaded).
+    pub fn backend() -> Result<Backend> {
+        Ok(module()?.backend)
+    }
+
+    /// What the media pipeline has to be told about the samples [`Widevine::decrypt`] hands back.
+    pub fn pipeline_drm() -> PipelineDrm {
+        let mut drm = module().map(|module| module.backend.pipeline()).unwrap_or_default();
+        let config = config();
+        if let Some(version) = config.svp_version {
+            drm.svp_version = (version != 0).then_some(version);
+        }
+        if let Some(kind) = &config.drm_type {
+            drm.drm_type = (!kind.is_empty()).then(|| kind.clone());
+        }
+        drm
     }
 
     /// The license server's service certificate, for privacy mode (requests encrypted to it).
@@ -132,6 +303,11 @@ impl Widevine {
         };
         self.session = Some(session);
         match self.shared.wait(|event| matches!(event, Event::Message { .. }))? {
+            // LG's library provisions the TV itself (from its own provisioning URL); this would mean it didn't, and
+            // the request is for Google's provisioning server, not the license server
+            Event::Message { kind: MESSAGE_INDIVIDUALIZATION, .. } => {
+                bail!("the CDM asked for the TV to be provisioned first (an individualization request), which isn't supported")
+            }
             Event::Message { message, .. } => Ok(message),
             _ => unreachable!(),
         }
@@ -194,9 +370,11 @@ impl Widevine {
             timestamp: sample.timestamp_us,
         };
         let mut block = Block { vtable: &BLOCK_VTABLE, buffer: std::ptr::null_mut(), timestamp: 0 };
+        // the third argument decides what comes back: serialized for the secure path (video) or clear (audio)
+        let stream = if sample.video { STREAM_VIDEO } else { STREAM_AUDIO };
         let status = self
             .shared
-            .with_cdm(|cdm| unsafe { ((*(*cdm).vtable).decrypt)(cdm, &input, &mut block) })
+            .with_cdm(|cdm| unsafe { ((*(*cdm).vtable).decrypt)(cdm, &input, &mut block, stream) })
             .context("the CDM is gone")?;
         let out = if block.buffer.is_null() {
             Vec::new()
@@ -228,7 +406,10 @@ impl Drop for Widevine {
             ((*(*cdm).vtable).destroy)(cdm);
         });
         *self.shared.cdm.lock().unwrap() = Cdm(std::ptr::null_mut());
-        unsafe { drop(Box::from_raw(self.host)) };
+        self.shared.stop();
+        // the host is left allocated (a few bytes an episode): the wrapper's luna thread can still deliver a callback
+        // after Destroy, and then it finds the host there, with nothing to call back into
+        let _ = self.host;
     }
 }
 
@@ -236,29 +417,70 @@ impl Drop for Widevine {
 struct Module {
     create: unsafe extern "C" fn(i32, *const c_char, u32, GetHost, *mut c_void) -> *mut c_void,
     version: unsafe extern "C" fn() -> *const c_char,
+    backend: Backend,
     _library: Library,
 }
 
+// the functions are process-wide and the library is never closed
+unsafe impl Send for Module {}
+unsafe impl Sync for Module {}
+
+impl Module {
+    fn version_text(&self) -> String {
+        let version = unsafe { (self.version)() };
+        if version.is_null() { "(no version)".to_string() } else { unsafe { CStr::from_ptr(version) }.to_string_lossy().into_owned() }
+    }
+}
+
 type GetHost = unsafe extern "C" fn(i32, *mut c_void) -> *mut c_void;
+
+/// The libraries to try, in order: the one `drm.json` or `CRUNCHY_CDM_LIBRARY` names, else the legacy library (what
+/// this app was proven on), then the wrapper.
+fn candidates() -> Vec<(String, Backend)> {
+    let named = std::env::var("CRUNCHY_CDM_LIBRARY").ok().filter(|name| !name.is_empty()).or_else(|| config().library.clone());
+    if let Some(name) = named {
+        let backend = Backend::from_path(&name);
+        return vec![(name, backend)];
+    }
+    LEGACY_LIBRARIES
+        .iter()
+        .map(|name| (name.to_string(), Backend::Legacy))
+        .chain(WRAPPER_LIBRARIES.iter().map(|name| (name.to_string(), Backend::Wrapper)))
+        .collect()
+}
+
+fn open(name: &str, backend: Backend) -> Result<Module> {
+    let library = Library::open_with(name, "InitializeCdmModule_10")?;
+    unsafe {
+        let initialize: unsafe extern "C" fn() = library.get("InitializeCdmModule_10")?;
+        let module = Module {
+            create: library.get("CreateCdmInstance")?,
+            version: library.get("GetCdmVersion")?,
+            backend,
+            _library: library,
+        };
+        initialize();
+        Ok(module)
+    }
+}
 
 fn module() -> Result<&'static Module> {
     static MODULE: OnceLock<Result<Module, String>> = OnceLock::new();
     MODULE
         .get_or_init(|| {
-            let load = || -> Result<Module> {
-                let library = Library::open(LIBRARY)?;
-                unsafe {
-                    let initialize: unsafe extern "C" fn() = library.get("InitializeCdmModule_10")?;
-                    let module = Module {
-                        create: library.get("CreateCdmInstance")?,
-                        version: library.get("GetCdmVersion")?,
-                        _library: library,
-                    };
-                    initialize();
-                    Ok(module)
+            let mut failures = Vec::new();
+            for (name, backend) in candidates() {
+                match open(&name, backend) {
+                    Ok(module) => {
+                        eprintln!("cdm: loaded {name}");
+                        return Ok(module);
+                    }
+                    Err(error) => failures.push(format!("{error:#}")),
                 }
-            };
-            load().map_err(|error| format!("{error:#}"))
+            }
+            let message = format!("no usable Widevine library on this TV: {}", failures.join("; "));
+            eprintln!("cdm: {message}");
+            Err(message)
         })
         .as_ref()
         .map_err(|error| anyhow!("{error}"))
@@ -310,25 +532,89 @@ impl Event {
 struct Cdm(*mut CdmObject);
 unsafe impl Send for Cdm {}
 
-#[derive(Default)]
-struct Shared {
-    events: Mutex<VecDeque<Event>>,
-    arrived: Condvar,
-    /// the instance, null once destroyed; held for every call into it (the CDM expects one caller at a time)
-    cdm: Mutex<Cdm>,
-}
-
 impl Default for Cdm {
     fn default() -> Cdm {
         Cdm(std::ptr::null_mut())
     }
 }
 
+/// A call for the CDM's thread.
+type Job = Box<dyn FnOnce() + Send + 'static>;
+
+/// Lets a value cross to the CDM's thread and back. Only used by [`Shared::run`], which waits for the call to finish
+/// before it returns, so whatever the value borrows outlives its use there.
+struct AssertSend<T>(T);
+unsafe impl<T> Send for AssertSend<T> {}
+
+impl<T> AssertSend<T> {
+    // a method, so closures capture the whole wrapper (and with it its Send) rather than the field inside
+    fn into_inner(self) -> T {
+        self.0
+    }
+}
+
+struct Shared {
+    events: Mutex<VecDeque<Event>>,
+    arrived: Condvar,
+    /// the instance, null once destroyed; only ever called on the CDM's thread
+    cdm: Mutex<Cdm>,
+    /// the CDM's thread: every call into the CDM runs there, one at a time (as Chromium calls it); `None` once stopped
+    jobs: Mutex<Option<Sender<Job>>>,
+    thread: ThreadId,
+}
+
 impl Shared {
-    /// `None` once the instance is gone.
+    fn new() -> Result<Arc<Shared>> {
+        let (sender, receiver) = channel::<Job>();
+        let thread = std::thread::Builder::new()
+            .name("cdm".into())
+            .spawn(move || {
+                for job in receiver {
+                    job();
+                }
+            })
+            .context("starting the CDM's thread")?;
+        Ok(Arc::new(Shared {
+            events: Mutex::new(VecDeque::new()),
+            arrived: Condvar::new(),
+            cdm: Mutex::new(Cdm::default()),
+            jobs: Mutex::new(Some(sender)),
+            thread: thread.thread().id(),
+        }))
+    }
+
+    /// Runs `call` on the CDM's thread and waits for it (inline when already there); `None` once stopped.
+    fn run<T>(&self, call: impl FnOnce() -> T) -> Option<T> {
+        if std::thread::current().id() == self.thread {
+            return Some(call());
+        }
+        let sender = self.jobs.lock().unwrap().clone()?;
+        let (done, result) = sync_channel::<AssertSend<T>>(1);
+        let call = AssertSend(call);
+        let job: Box<dyn FnOnce() + Send + '_> = Box::new(move || {
+            let call = call.into_inner();
+            let _ = done.send(AssertSend(call()));
+        });
+        // SAFETY: the job may borrow from this frame; it's either run or dropped by the CDM's thread before `recv`
+        // returns (the result's sender lives inside it), and we don't return before `recv` does
+        let job: Job = unsafe { std::mem::transmute::<Box<dyn FnOnce() + Send + '_>, Job>(job) };
+        sender.send(job).ok()?;
+        result.recv().ok().map(AssertSend::into_inner)
+    }
+
+    /// Lets the CDM's thread finish what it was given and end.
+    fn stop(&self) {
+        self.jobs.lock().unwrap().take();
+    }
+
+    /// Calls the instance on its thread; `None` once it's gone.
     fn with_cdm<T>(&self, call: impl FnOnce(*mut CdmObject) -> T) -> Option<T> {
-        let cdm = self.cdm.lock().unwrap();
-        if cdm.0.is_null() { None } else { Some(call(cdm.0)) }
+        self.run(|| {
+            // not held during the call: a callback may come back in on this thread
+            let cdm = self.cdm.lock().unwrap().0;
+            if cdm.is_null() { None } else { Some(call(cdm)) }
+        })
+        .flatten()
     }
 
     fn push(&self, event: Event) {
@@ -364,13 +650,28 @@ impl Shared {
         }
     }
 
-    /// Runs `call` on the CDM later, from another thread (the CDM must not be re-entered from a callback).
+    /// Runs `call` on the CDM later, as a call of its own on the CDM's thread (the CDM must not be re-entered from a
+    /// callback).
     fn later(self: &Arc<Self>, delay: Duration, call: impl FnOnce(*mut CdmObject) + Send + 'static) {
         let shared = self.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(delay);
-            shared.with_cdm(call);
-        });
+        let queue = move || {
+            let Some(sender) = shared.jobs.lock().unwrap().clone() else { return };
+            let target = shared.clone();
+            let _ = sender.send(Box::new(move || {
+                let cdm = target.cdm.lock().unwrap().0;
+                if !cdm.is_null() {
+                    call(cdm);
+                }
+            }));
+        };
+        if delay.is_zero() {
+            queue();
+        } else {
+            std::thread::spawn(move || {
+                std::thread::sleep(delay);
+                queue();
+            });
+        }
     }
 }
 
@@ -423,7 +724,8 @@ struct CdmVtable {
     close_session: unsafe extern "C" fn(*mut CdmObject, u32, *const c_char, u32),
     _remove_session: usize,
     timer_expired: unsafe extern "C" fn(*mut CdmObject, *mut c_void),
-    decrypt: unsafe extern "C" fn(*mut CdmObject, *const InputBuffer, *mut Block) -> u32,
+    /// LG's: `Decrypt(const InputBuffer_2&, DecryptedBlock*, StreamType)` (the mangled name in both libraries)
+    decrypt: unsafe extern "C" fn(*mut CdmObject, *const InputBuffer, *mut Block, u32) -> u32,
     _initialize_audio_decoder: usize,
     _initialize_video_decoder: usize,
     _deinitialize_decoder: usize,

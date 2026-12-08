@@ -160,6 +160,9 @@ impl CrunchyApp {
         eprintln!("crunchy: data in {}", dir.display());
         let settings = Settings::load(&dir);
         crunchy_player::set_debug(settings.debug_log || std::env::var("CRUNCHY_DEBUG").is_ok_and(|v| v != "0"));
+        // overrides for the TV's Widevine library and the secure video path, if drm.json is there
+        #[cfg(target_os = "linux")]
+        crunchy_player::cdm::configure(crunchy_player::cdm::Config::from_file(&dir.join("drm.json")).unwrap_or_default());
         // before the first frame, which is drawn in it
         i18n::apply(&settings.ui_language);
         let (width, height) = settings.surface_size();

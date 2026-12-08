@@ -3,6 +3,8 @@
 
 mod app;
 mod gfx;
+#[cfg(target_os = "linux")]
+mod luna;
 mod player;
 mod platform;
 

@@ -64,6 +64,24 @@ either sat idle (the CDN's HTTPS) or fetched the init segments and `sidx` and th
 Hardsubbed streams (Crunchyroll offers one per subtitle language) give subtitles without an ASS renderer for now.
 `crates/player/examples/spike.rs` checks the DRM side from an ssh shell (stream, license, decrypt), as the app's user.
 
+## Newer firmware: `libwidevine-wrapper.so` (2026-12-08)
+
+webOS 23 and later TVs (seen on 23.20.50.01 W23O, 33.20.40.01 W22H, 43.21.70.01 W23O in webosbrew's symbol dumps,
+and on a user's aarch64 TV with a 32-bit userland) don't have `libwvcdm_shared.so`. They have `libwidevine-wrapper.so.1.0.0`
+(package `lib32-widevine-service`), which exports the same `InitializeCdmModule_10`, `CreateCdmInstance`,
+`GetCdmVersion` and `wvcdm::WvContentDecryptionModule_10` (interface 10, the same vtable), links
+`libsvp_inband_serializer` like the old library, and talks to the CDM in the Widevine service over luna and a socket.
+`libwidevine_ce_cdm_shared.so.17` there is the CE CDM (`widevine::Cdm`), not a library CDM.
+
+What others do with it: Kodi's inputstream.adaptive tries `/usr/lib/libwidevine-wrapper.so` then
+`/usr/lib/libwvcdm_shared.so`, initializes with hardware-secure codecs, and Kodi's Starfish pipeline adds
+`externalStreamingInfo.svpVersion` (40 on webOS 5+) and `drm.type: WIDEVINE_MODULAR` to the load payload. The webOS
+25 DRM bridge (lennylxx/webos-drm-bridge) initializes with `(false, false, true)`, decrypts video with
+`kStreamTypeVideo` into an `ibpi` record and audio with `kStreamTypeAudio` into clear samples, makes every CDM call on
+one thread, and registers the wrapper's luna client anonymously because `com.webos.widevine-wrapper.*` was refused to
+it. The player now does the same for the wrapper (and keeps webOS 6's settings for the old library); `drm.json`
+overrides them.
+
 ## Everything else is low risk
 
 UI on GLES2 at 60 fps, the Crunchyroll API (auth, profiles, home feed, CMS, play, keep-alive, playheads), images and

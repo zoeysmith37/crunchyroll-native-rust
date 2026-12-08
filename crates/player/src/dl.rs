@@ -21,6 +21,30 @@ impl Library {
         Ok(Library(handle))
     }
 
+    /// Opens `name` only if it exports `symbol`: probed privately first (`RTLD_LOCAL`), so a library of the wrong kind
+    /// (say a symlink to another Widevine build) never lends its symbols to the ones loaded after it, then made
+    /// global like [`Library::open`].
+    pub fn open_with(name: &str, symbol: &str) -> Result<Library> {
+        let cname = CString::new(name)?;
+        let probe = unsafe { libc::dlopen(cname.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+        if probe.is_null() {
+            bail!("dlopen {name}: {}", last_error());
+        }
+        let csymbol = CString::new(symbol)?;
+        if unsafe { libc::dlsym(probe, csymbol.as_ptr()) }.is_null() {
+            let error = last_error();
+            unsafe { libc::dlclose(probe) };
+            bail!("{name} isn't the right library: dlsym {symbol}: {error}");
+        }
+        let global = unsafe { libc::dlopen(cname.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL | libc::RTLD_NOLOAD) };
+        if global.is_null() {
+            // still usable through the private handle
+            return Ok(Library(probe));
+        }
+        unsafe { libc::dlclose(probe) };
+        Ok(Library(global))
+    }
+
     /// A function pointer of type `T` (an `unsafe extern "C" fn`) for `symbol`.
     pub unsafe fn get<T: Copy>(&self, symbol: &str) -> Result<T> {
         assert_eq!(size_of::<T>(), size_of::<*mut c_void>());
