@@ -220,6 +220,9 @@ static ENTRIES: &[[&str; 6]] = &[
         "Impossibile raggiungere Crunchyroll. Premi OK per riprovare."],
     ["Couldn’t load the episode", "No se pudo cargar el episodio", "Não foi possível carregar o episódio",
         "Impossible de charger l’épisode", "Die Folge konnte nicht geladen werden", "Impossibile caricare l’episodio"],
+    ["Reconnecting…", "Reconectando…", "Reconectando…", "Reconnexion…", "Verbindung wird wiederhergestellt…", "Riconnessione…"],
+    ["Open my last profile", "Abrir mi último perfil", "Abrir meu último perfil", "Ouvrir mon dernier profil",
+        "Mein letztes Profil öffnen", "Apri il mio ultimo profilo"],
     // the profiles
     ["Who’s going on an adventure?", "¿Quién se irá de aventura?", "Quem vai embarcar na aventura?", "Qui part à l’aventure\u{a0}?",
         "Wer zieht los ins Abenteuer?", "Chi parte all’avventura?"],

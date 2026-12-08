@@ -44,6 +44,7 @@ Transitions
 | (launch) | — | | `Starting` | `Start` |
 | `Starting` | `NeedsSignIn` | | `SignIn` | `RequestCode` |
 | `Starting` | `Profiles` | | `Profiles` | |
+| `Starting` | `Profiles` | "Open my last profile" on, last profile listed | `Switching(last)` | `SelectProfile(last)` (launch only) |
 | `Starting` | `StartFailed(msg)` | | `Starting{failed: msg, failures+1}` | retry after 3 s, doubling to 60 s |
 | `Starting` | frame | `retry_at` passed | `Starting` | `Start` |
 | `Starting` | OK | `failed` | `Starting` | `Start` now |
@@ -97,8 +98,17 @@ shows `CodeExpired` or `CodeFailed`.
 | `refused()`: `Authentication`, HTTP 400/401/403 | the token was refused | `None` → sign in again |
 | anything else (no network, TLS, timeout, 5xx, 429, Cloudflare, decode) | nothing about the token | `Err` → `StartFailed`, session kept on disk |
 
+While a session is up, crunchyroll-rs renews the access token by itself, which hands back a new refresh token; a
+task in the worker checks every 15 s (`TOKEN_CHECK`) and saves it when it changed (`save_rotated_token`; never an
+empty or missing one over a saved one).
+
+The profiles fetched last are kept with the `session_gen` they're of; the catalog's context takes the content
+language from them instead of fetching them again on the way to Home. Any profile change (update, create, delete)
+drops them first.
+
 Invariants
 - **I6** Only a refusal sends a saved session to the sign-in screen.
+- **I6b** The refresh token on disk is the session's current one, give or take 15 s.
 - **I7** An answer about the account is only sent if the session it was asked of is still current (`send_profiles`
   compares `session_gen` before and after).
 
@@ -184,7 +194,9 @@ Implicit state from `requested`/`request`, `playback`, `started`, `failed`, `sto
 | Couldn't start | OK | | Opening | `retries = 0` |
 | Buffering | engine `Playing` | | Playing | `ever_played` |
 | Buffering | engine `Failed` | | as `PlaybackFailed` | |
-| Playing | engine `Failed` | | Stopped | playhead saved |
+| Playing | engine `Failed` | was playing, fewer than 3 resumes | Waiting to retry (from where it stopped) | playhead saved, "Reconnecting…" |
+| Playing | engine `Failed` | paused, or 3 resumes | Stopped | playhead saved |
+| Playing | a minute of playing | | Playing | resumes forgotten |
 | Stopped | OK / Play | | Opening (from where it stopped) | |
 | Playing | engine `Ended` | | Ended | playhead saved |
 | Ended | 2 s later (`NEXT_AFTER`) | episode | asks `Adjacent(forward)` | |
@@ -194,7 +206,8 @@ Implicit state from `requested`/`request`, `playback`, `started`, `failed`, `sto
 | any | Back | | (page closed) | playhead saved, `StopPlay{request}` |
 | any | menu change (audio/subtitles/quality) | | Opening (same position) | new `request` |
 
-Invariants: **I11** only the newest request's answer is taken; **I12** leaving cancels whatever is still being
+Invariants: **I10b** a video that stops while playing is picked up again by itself a few times before it asks for
+OK, and never starts playing by itself after stopping while paused; **I11** only the newest request's answer is taken; **I12** leaving cancels whatever is still being
 opened; **I13** an `Adjacent` request is always answered, so `adjacent` never stays set.
 
 ## 8. Play requests in the worker (`worker.rs`, `PlayRequests`)

@@ -47,6 +47,8 @@ pub struct Settings {
     pub ui_resolution: String,
     /// the profile chosen last, focused first in the picker
     pub last_profile: Option<String>,
+    /// at launch, straight to the profile chosen last instead of the profile picker
+    pub open_last_profile: bool,
     /// the interface's language: "auto" (the TV's), or en, es, pt, fr, de or it
     pub ui_language: String,
 }
@@ -67,6 +69,7 @@ impl Default for Settings {
             hidden_tabs: Vec::new(),
             ui_resolution: "1080p".into(),
             last_profile: None,
+            open_last_profile: false,
             ui_language: "auto".into(),
         }
     }
@@ -122,6 +125,7 @@ enum Row {
     ContentLanguage,
     AudioLanguage,
     SubtitleLanguage,
+    OpenLastProfile,
     SignOut,
 }
 
@@ -143,6 +147,7 @@ impl Row {
             Row::ContentLanguage => t("Titles and synopses"),
             Row::AudioLanguage => t("Preferred audio"),
             Row::SubtitleLanguage => t("Preferred subtitles"),
+            Row::OpenLastProfile => t("Open my last profile"),
             Row::SignOut => t("Sign Out"),
         }
     }
@@ -166,6 +171,7 @@ impl Row {
             Row::UiLanguage => Icon::Tv,
             Row::ContentLanguage => Icon::TextSize,
             Row::AudioLanguage => Icon::Speaker,
+            Row::OpenLastProfile => Icon::User,
             Row::SignOut => Icon::Logout,
         }
     }
@@ -185,7 +191,7 @@ fn sections() -> Vec<(&'static str, Vec<Row>)> {
         ),
         (t("LANGUAGE"), vec![Row::UiLanguage, Row::ContentLanguage, Row::AudioLanguage, Row::SubtitleLanguage]),
         (t("ADVANCED"), vec![Row::DebugLog]),
-        (t("ACCOUNT"), vec![Row::SignOut]),
+        (t("ACCOUNT"), vec![Row::OpenLastProfile, Row::SignOut]),
     ]
 }
 
@@ -209,6 +215,7 @@ fn options(row: Row, state: &State) -> Vec<(String, String)> {
         Row::Interface => pairs(&[("full", t("Full")), ("lite", t("Lite"))]),
         Row::ControlsSize => pairs(&[("normal", t("Normal")), ("small", t("Small"))]),
         Row::DebugLog => pairs(&[("no", t("No")), ("yes", t("Yes"))]),
+        Row::OpenLastProfile => pairs(&[("no", t("No")), ("yes", t("Yes"))]),
         Row::Clock => pairs(&[("24", t("24-hour")), ("12", t("12-hour (AM / PM)"))]),
         Row::Resolution => pairs(&[("1080p", t("1080p (recommended)")), ("1440p", "1440p"), ("2160p", "4K (2160p)")]),
         Row::TabShown(_) => pairs(&[("show", t("Show")), ("hide", t("Hide"))]),
@@ -246,6 +253,7 @@ fn value(row: Row, state: &State) -> Option<String> {
         Row::SkipFor => s.skip_for.to_string(),
         Row::ControlsSize => if s.small_controls { "small" } else { "normal" }.into(),
         Row::DebugLog => if s.debug_log { "yes" } else { "no" }.into(),
+        Row::OpenLastProfile => if s.open_last_profile { "yes" } else { "no" }.into(),
         Row::FirstRow => if s.continue_first { "continue" } else { "suggestions" }.into(),
         Row::Interface => if s.lite { "lite" } else { "full" }.into(),
         Row::Clock => if s.clock_24h { "24" } else { "12" }.into(),
@@ -302,6 +310,7 @@ impl SettingsPage {
             Row::SkipFor => s.skip_for = chosen.parse().unwrap_or(10),
             Row::ControlsSize => s.small_controls = chosen == "small",
             Row::DebugLog => s.debug_log = chosen == "yes",
+            Row::OpenLastProfile => s.open_last_profile = chosen == "yes",
             Row::FirstRow => s.continue_first = chosen == "continue",
             Row::Interface => s.lite = chosen == "lite",
             Row::Clock => s.clock_24h = chosen == "24",

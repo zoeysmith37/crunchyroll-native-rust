@@ -27,6 +27,11 @@ pub fn device_identifier(saved: &Saved) -> DeviceIdentifier {
     }
 }
 
+/// Whether the token in use is a new one worth saving (never an empty one in place of a saved one).
+fn token_changed(saved: Option<&str>, current: Option<&str>) -> bool {
+    matches!(current, Some(current) if !current.is_empty() && Some(current) != saved)
+}
+
 /// Whether a sign-in error is Crunchyroll refusing the token, so that signing in again is the only way on. Anything
 /// else (no network, a TLS failure from a wrong clock, a timeout, a 5xx, Cloudflare, an answer that didn't parse)
 /// says nothing about the token: treating it as signed out would send a working session to the sign-in screen.
@@ -136,6 +141,19 @@ impl Session {
         }
     }
 
+    /// Saves the refresh token if it changed since it was saved: renewing the access token while the app runs
+    /// (crunchyroll-rs does it by itself every few minutes) hands back a new refresh token, and a session that only
+    /// saved the one it started with could find it refused at the next launch. Whether it saved.
+    pub async fn save_rotated_token(&mut self) -> Result<bool> {
+        let current = self.refresh_token().await;
+        if !token_changed(self.saved.refresh_token.as_deref(), current.as_deref()) {
+            return Ok(false);
+        }
+        self.saved.refresh_token = current;
+        self.store.save(&self.saved).context("saving the renewed session")?;
+        Ok(true)
+    }
+
     /// Saves the current (rotated) refresh token.
     pub async fn persist(&mut self) -> Result<()> {
         if let Some(token) = self.refresh_token().await {
@@ -149,6 +167,15 @@ impl Session {
 mod tests {
     use super::*;
     use reqwest::StatusCode;
+
+    #[test]
+    fn a_renewed_token_is_saved_and_nothing_else_is() {
+        assert!(token_changed(Some("old"), Some("new")), "renewed while the app ran");
+        assert!(token_changed(None, Some("new")));
+        assert!(!token_changed(Some("same"), Some("same")), "no write every tick");
+        assert!(!token_changed(Some("old"), None), "a session without one doesn't erase the saved one");
+        assert!(!token_changed(Some("old"), Some("")), "nor does an empty one");
+    }
 
     #[test]
     fn only_a_refused_token_means_signing_in_again() {
