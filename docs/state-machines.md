@@ -223,7 +223,7 @@ has it (Latin, Greek, Cyrillic); else burned in when the stream has it that way;
 | drawn `a` | `SubtitlesFailed(url)` | burned-in `a` (reopen) if the stream has it, else none and a toast | |
 | Opening | `Playback` | its `tracks.drawn` shown | `held_stream` dropped (the new playback holds the session) |
 
-Lines show at the position the player last reported run on while playing (it reports 4 times a second), at most
+After a seek, lines follow the player's position as soon as it's within 10 s before the target (the keyframe the picture starts on) rather than waiting out the bar's hold. Lines show at the position the player last reported run on while playing (it reports 4 times a second), at most
 0.5 s past it; none while scrubbing or a seek is being taken in.
 
 Seeking: `jump` (the knob moved, not yet sent) → after 700 ms of rest, or OK on the bar → `seeking(target)` (sent) →
@@ -232,11 +232,12 @@ cleared once the player reports a position within 3 s of the target, or after 3 
 sent). Holding an arrow doubles the jump every 0.5 s from 5 s, up to 300 s and a tenth of the video (60 s with the
 bar out of view); a new press starts at 5 s.
 
-Size and timing (`subtitle_scale`, `subtitle_delay_ms`, from Settings when the page is shown): the subtitles menu's
-last two lines open **Size** and **Timing** menus over the same button. Moving their focus (keys or pointer) shows
-that choice at once (a preview, not saved); OK saves it to Settings and goes back to the subtitles menu; Back goes
+Size, timing and colour (`subtitle_scale`, `subtitle_delay_ms`, `subtitle_colour`, from Settings when the page is
+shown): the subtitle settings button (drawn subtitles only) opens a menu of the three, each opening its own menu over
+the same button. Moving their focus (keys or pointer) shows
+that choice at once (a preview, not saved); OK saves it to Settings and goes back to the subtitle settings menu; Back goes
 back without it; a click beside the menu, Left or Right close it without it (**I15**: what's drawn always ends up
-what Settings say, unless a size or timing menu is open).
+what Settings say, unless a size, timing or colour menu is open).
 
 Invariants: **I10b** a video that stops while playing is picked up again by itself a few times before it asks for
 OK, and never starts playing by itself after stopping while paused; **I11** only the newest request's answer is taken; **I12** leaving cancels whatever is still being

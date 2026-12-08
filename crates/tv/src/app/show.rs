@@ -107,6 +107,9 @@ pub struct ShowPage {
     season_focus: usize,
     /// when the focus came to rest on a season tab (it opens after a moment)
     season_rest: Option<Instant>,
+    /// the season shown when the focus came onto the tabs, or the one chosen there with OK: the tools (mark as
+    /// watched) are for it, not for the seasons the focus opened on its way across to them
+    tabs_entry: Option<usize>,
     tabs_scroll: f32,
     tool: usize,
     episodes: HashMap<String, Vec<Card>>,
@@ -150,6 +153,7 @@ impl ShowPage {
             season: 0,
             season_focus: 0,
             season_rest: None,
+            tabs_entry: None,
             tabs_scroll: 0.0,
             tool: 0,
             episodes: HashMap::new(),
@@ -505,10 +509,14 @@ impl Page for ShowPage {
             return if key == Key::Back { Nav::Back } else { Nav::Stay };
         }
         self.placed = true;
+        if self.zone != Zone::Seasons {
+            self.tabs_entry = None;
+        }
         match self.zone {
             Zone::Actions => return self.key_actions(key, env),
             Zone::Seasons => {
                 let count = self.show.as_ref().map(|s| s.seasons.len()).unwrap_or(0);
+                let entry = *self.tabs_entry.get_or_insert(self.season);
                 match key {
                     Key::Left => {
                         self.season_focus = self.season_focus.saturating_sub(1);
@@ -519,12 +527,20 @@ impl Page for ShowPage {
                             self.season_focus += 1;
                             self.season_rest = Some(Instant::now());
                         } else {
+                            // past the last tab: the seasons crossed to get here opened as the focus rested on
+                            // them (and the last may be about to); the tools are for the one it came from
+                            self.season_rest = None;
+                            self.tabs_entry = None;
+                            if entry != self.season {
+                                self.select_season(entry, env.worker);
+                            }
                             self.tool = 0;
                             self.zone = Zone::Tools;
                         }
                     }
                     Key::Ok => {
                         self.season_rest = None;
+                        self.tabs_entry = Some(self.season_focus);
                         self.select_season(self.season_focus, env.worker);
                     }
                     Key::Up => self.zone = Zone::Actions,
@@ -1021,6 +1037,59 @@ mod tests {
     use super::*;
     use crate::app::testing::{sent, state};
     use crate::app::worker::Worker;
+
+    fn series(seasons: usize) -> ShowPage {
+        let card = Card { id: "S".into(), kind: Kind::Series, ..Default::default() };
+        let mut page = ShowPage::new("S".into(), Kind::Series, card.clone(), None);
+        let seasons = (0..seasons)
+            .map(|i| crunchy_core::content::SeasonInfo { id: format!("s{i}"), ..Default::default() })
+            .collect();
+        page.show = Some(Show { card, seasons, ..Default::default() });
+        page.zone = Zone::Seasons;
+        page
+    }
+
+    /// The focus crosses the tabs to the tools slowly enough for each season to open on the way.
+    fn cross(page: &mut ShowPage, env: &mut Env, tabs: usize) {
+        for _ in 0..tabs {
+            page.key(Key::Right, env);
+            // rested on it: it opens (as draw does after half a second)
+            page.season_rest = None;
+            page.select_season(page.season_focus, env.worker);
+        }
+    }
+
+    #[test]
+    fn marking_a_season_is_for_the_one_you_came_from_not_the_ones_crossed() {
+        let (worker, _commands, _events) = Worker::detached();
+        let mut state = state();
+        let mut env = Env { worker: &worker, state: &mut state };
+        let mut page = series(4);
+        cross(&mut page, &mut env, 3);
+        assert_eq!(page.season, 3, "crossing opened each season on the way");
+        page.key(Key::Right, &mut env);
+        assert!(page.zone == Zone::Tools);
+        assert_eq!(page.season, 0, "before: the tools marked the last season crossed");
+        assert!(page.season_rest.is_none(), "and nothing opens behind the tools a moment later");
+    }
+
+    #[test]
+    fn a_season_chosen_with_ok_is_the_one_marked() {
+        let (worker, _commands, _events) = Worker::detached();
+        let mut state = state();
+        let mut env = Env { worker: &worker, state: &mut state };
+        let mut page = series(4);
+        page.key(Key::Right, &mut env);
+        page.key(Key::Ok, &mut env);
+        cross(&mut page, &mut env, 2);
+        page.key(Key::Right, &mut env);
+        assert!(page.zone == Zone::Tools);
+        assert_eq!(page.season, 1, "the one chosen on purpose");
+        // back from the tools and over again: it's still about where the focus came from
+        page.key(Key::Left, &mut env);
+        page.key(Key::Right, &mut env);
+        assert_eq!(page.season, 1);
+    }
 
     #[test]
     fn a_list_that_failed_is_asked_for_again_later() {

@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.4.0 — 2026-12-08
+
+### Added
+
+- **Subtitle colour**: white, yellow, cyan, green or pink, in Settings → Playback and in the player.
+- **A subtitle settings button in the player**, next to Subtitles, for size, timing and colour. These used to be
+  tucked away at the bottom of the subtitles menu. Each one still previews live as you move through it.
+
+### Changed
+
+- The player's buttons no longer show their names underneath. They didn't fit and weren't needed.
+
+### Fixed
+
+- **Mark season as watched marks the right season.** Getting to it meant crossing the other season tabs, and each
+  one opened as you went, so it marked the last season instead of yours. It now marks the season you started from,
+  or the one you picked with OK on the way.
+- **Subtitles come back straight after a seek.** They waited up to 3 seconds for the player to land exactly on the
+  target, which is longer than most lines, so the line you landed in never showed. They now follow the picture from
+  the moment it plays.
+
 ## 1.3.0 — 2026-12-08
 
 ### Added

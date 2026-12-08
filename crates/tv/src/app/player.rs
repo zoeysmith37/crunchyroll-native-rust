@@ -1,8 +1,8 @@
 //! The player, laid out like the web app's (moonstone's video player in its Apple TV skin). The video fills the
 //! screen; a key brings up, over a fade at the bottom, the title and the times, a white progress bar and a row of
 //! round buttons: information, mark as watched and the thumbs on the left; the previous episode, play/pause and the
-//! next one in the middle; subtitles, audio and quality on the right, each with its menu above it. The controls
-//! always come up on play/pause; a button's name shows under it once the focus rests there. With the controls hidden,
+//! next one in the middle; subtitles, their size, timing and colour, audio and quality on the right, each with its
+//! menu above it. The controls always come up on play/pause. With the controls hidden,
 //! OK is play/pause and left and right jump (5 seconds a press; held, further the longer it's held, up to 30); on the
 //! bar they move the knob (up to 90 s a jump with the thumbnails in view); either way the video goes there once the
 //! arrows rest, or at once with OK on the bar.
@@ -26,7 +26,7 @@ use crate::player::{Playback, SoftSub, StreamHandle, SubtitlePlan, Wanted, plan}
 use super::i18n::{Text, t, tr};
 use super::languages;
 use super::pointer::{Act, Spot};
-use super::settings::{subtitle_delays, subtitle_scale_of, subtitle_sizes};
+use super::settings::{subtitle_colour_of, subtitle_colours, subtitle_delays, subtitle_scale_of, subtitle_sizes};
 use super::theme::*;
 use super::worker::{Command, Event, Worker};
 use super::ui::Ui;
@@ -61,8 +61,6 @@ const SPINNER_AFTER: Duration = Duration::from_millis(350);
 const SAVE_EVERY: Duration = Duration::from_secs(15);
 /// The next episode starts this long after the end.
 const NEXT_AFTER: Duration = Duration::from_secs(2);
-/// A button's name shows under it once the focus rests this long.
-const NAME_AFTER: Duration = Duration::from_millis(1200);
 /// "Previous" restarts the episode after this much of it, and goes to the one before only earlier.
 const RESTART_AFTER: Duration = Duration::from_secs(30);
 
@@ -104,6 +102,8 @@ enum Control {
     PlayPause,
     Next,
     Subtitles,
+    /// size, timing and colour of drawn subtitles
+    SubtitleStyle,
     Audio,
     Quality,
 }
@@ -120,6 +120,7 @@ impl Control {
             Control::PlayPause => t("Pause"),
             Control::Next => t("Next episode"),
             Control::Subtitles => t("Subtitles"),
+            Control::SubtitleStyle => t("Subtitle settings"),
             Control::Audio => t("Audio"),
             Control::Quality => t("Quality"),
         }
@@ -138,15 +139,18 @@ enum MenuKind {
     Subtitles,
     Audio,
     Quality,
-    /// the subtitles menu's size and timing, opened from it over the same button: the subtitles change as the
-    /// focus moves through them, OK keeps it (in the settings too), Back puts it back
+    /// the subtitle settings button's menu: size, timing and colour, each opening its own menu over the same button,
+    /// where the subtitles change as the focus moves, OK keeps it (in the settings too) and Back puts it back
+    SubtitleStyle,
     SubtitleSize,
     SubtitleTiming,
+    SubtitleColour,
 }
 
-/// The subtitles menu's lines that open the size and timing menus (after the languages).
+/// The subtitle settings menu's lines.
 const SIZE_LINE: &str = "@size";
 const TIMING_LINE: &str = "@timing";
+const COLOUR_LINE: &str = "@colour";
 /// A menu shows at most this many lines (it scrolls).
 const MENU_LINES: usize = 6;
 
@@ -162,7 +166,9 @@ struct Menu {
 
 impl Menu {
     fn new(kind: MenuKind, options: Vec<String>, selected: usize) -> Menu {
-        let mut menu = Menu { kind, options, selected, focus: selected, first: 0 };
+        // `selected` past the end: nothing ticked, the focus on the first line
+        let focus = if selected < options.len() { selected } else { 0 };
+        let mut menu = Menu { kind, options, selected, focus, first: 0 };
         menu.keep_in_view();
         menu
     }
@@ -229,9 +235,10 @@ pub struct PlayerPage {
     /// the position the player reported last and when it changed: subtitles go by it between its updates (4 a
     /// second), so they don't come up to a quarter of a second late
     clock: Option<(Duration, Instant)>,
-    /// the settings' subtitle size and timing (shown this much later; earlier when negative)
+    /// the settings' subtitle size, timing (shown this much later; earlier when negative) and colour
     subtitle_scale: f32,
     subtitle_delay_ms: i32,
+    subtitle_colour: Color,
     /// it was playing (not paused) when last seen, and the times it was picked up again after stopping
     was_playing: bool,
     resumes: u32,
@@ -253,7 +260,6 @@ pub struct PlayerPage {
     /// the last key the remote pressed (none yet: `activity` also counts the video arriving)
     last_key: Option<Instant>,
     focus: Focus,
-    focus_at: Instant,
     /// the button the focus goes back to from the bar
     last_button: Control,
     menu: Option<Menu>,
@@ -325,6 +331,7 @@ impl PlayerPage {
             clock: None,
             subtitle_scale: 1.0,
             subtitle_delay_ms: 0,
+            subtitle_colour: Color(1.0, 1.0, 1.0, 1.0),
             was_playing: false,
             resumes: 0,
             state_logged: None,
@@ -338,7 +345,6 @@ impl PlayerPage {
             activity: now,
             last_key: None,
             focus: Focus::Button(Control::PlayPause),
-            focus_at: now,
             last_button: Control::PlayPause,
             menu: None,
             info: false,
@@ -592,8 +598,6 @@ impl PlayerPage {
     fn show_controls(&mut self) {
         if !self.controls {
             self.controls = true;
-            // the focused button's name waits again, as if the focus had just arrived
-            self.focus_at = Instant::now();
             // they always come up on play/pause
             self.set_focus(Focus::Button(Control::PlayPause));
         }
@@ -607,10 +611,7 @@ impl PlayerPage {
         if let Focus::Button(control) = focus {
             self.last_button = control;
         }
-        if focus != self.focus {
-            self.focus = focus;
-            self.focus_at = Instant::now();
-        }
+        self.focus = focus;
     }
 
     /// The buttons: left, middle and right groups.
@@ -626,6 +627,10 @@ impl PlayerPage {
         let mut right = Vec::new();
         if tracks.is_some_and(|tracks| !tracks.languages().is_empty()) {
             right.push(Control::Subtitles);
+            // burned-in subtitles are part of the picture: nothing to set
+            if self.wanted.drawn {
+                right.push(Control::SubtitleStyle);
+            }
         }
         if tracks.is_some_and(|tracks| tracks.audios.len() > 1) {
             right.push(Control::Audio);
@@ -830,6 +835,7 @@ impl PlayerPage {
             Control::PlayPause => self.toggle(playback),
             Control::Next => self.ask_adjacent(env.worker, true),
             Control::Subtitles => self.open_menu(MenuKind::Subtitles, env.state),
+            Control::SubtitleStyle => self.open_menu(MenuKind::SubtitleStyle, env.state),
             Control::Audio => self.open_menu(MenuKind::Audio, env.state),
             Control::Quality => self.open_menu(MenuKind::Quality, env.state),
         }
@@ -838,12 +844,21 @@ impl PlayerPage {
     // ---- menus ----
 
     fn open_menu(&mut self, kind: MenuKind, state: &State) {
+        match kind {
+            MenuKind::SubtitleStyle => {
+                let lines = [SIZE_LINE, TIMING_LINE, COLOUR_LINE].map(String::from).to_vec();
+                self.menu = Some(Menu::new(kind, lines, usize::MAX));
+                return;
+            }
+            MenuKind::SubtitleSize | MenuKind::SubtitleTiming | MenuKind::SubtitleColour => {
+                return self.open_subtitle_menu(kind, state);
+            }
+            _ => {}
+        }
         let Some(tracks) = self.playback.as_ref().map(|playback| &playback.tracks) else { return };
         let (options, current): (Vec<String>, String) = match kind {
             MenuKind::Subtitles => {
-                // size and timing are the drawn subtitles' (burned-in ones are part of the picture)
-                let extra = if self.wanted.drawn { vec![SIZE_LINE.to_string(), TIMING_LINE.to_string()] } else { Vec::new() };
-                let options = std::iter::once("off".to_string()).chain(tracks.languages()).chain(extra).collect();
+                let options = std::iter::once("off".to_string()).chain(tracks.languages()).collect();
                 let current = self.drawn_sub.as_ref().map(|sub| sub.locale.clone()).or_else(|| tracks.subtitle.clone());
                 (options, current.unwrap_or_else(|| "off".into()))
             }
@@ -853,7 +868,7 @@ impl PlayerPage {
                 let current = if QUALITIES.contains(&current.as_str()) { current.clone() } else { "adaptive".into() };
                 (QUALITIES.iter().map(|value| value.to_string()).collect(), current)
             }
-            MenuKind::SubtitleSize | MenuKind::SubtitleTiming => return self.open_subtitle_menu(kind, state),
+            _ => return,
         };
         let selected = options.iter().position(|value| *value == current).unwrap_or(0);
         self.menu = Some(Menu::new(kind, options, selected));
@@ -861,20 +876,24 @@ impl PlayerPage {
 
     /// The size or timing menu, over the subtitles button.
     fn open_subtitle_menu(&mut self, kind: MenuKind, state: &State) {
-        let (options, current) = if kind == MenuKind::SubtitleSize {
-            (subtitle_sizes(), state.settings.subtitle_size.clone())
-        } else {
-            (subtitle_delays(), state.settings.subtitle_delay_ms.to_string())
+        let (options, current) = match kind {
+            MenuKind::SubtitleSize => (subtitle_sizes(), state.settings.subtitle_size.clone()),
+            MenuKind::SubtitleColour => (subtitle_colours(), state.settings.subtitle_colour.clone()),
+            _ => (subtitle_delays(), state.settings.subtitle_delay_ms.to_string()),
         };
         let options: Vec<String> = options.into_iter().map(|(value, _)| value).collect();
         let selected = options.iter().position(|value| *value == current).unwrap_or(options.len() / 2);
         self.menu = Some(Menu::new(kind, options, selected));
     }
 
-    /// Back to the subtitles menu from its size or timing menu, on the line that opened it.
-    fn back_to_subtitles(&mut self, from: MenuKind, state: &State) {
-        self.open_menu(MenuKind::Subtitles, state);
-        let line = if from == MenuKind::SubtitleSize { SIZE_LINE } else { TIMING_LINE };
+    /// Back to the subtitle settings menu from one of its menus, on the line that opened it.
+    fn back_to_style(&mut self, from: MenuKind, state: &State) {
+        self.open_menu(MenuKind::SubtitleStyle, state);
+        let line = match from {
+            MenuKind::SubtitleSize => SIZE_LINE,
+            MenuKind::SubtitleColour => COLOUR_LINE,
+            _ => TIMING_LINE,
+        };
         if let Some(menu) = self.menu.as_mut()
             && let Some(index) = menu.options.iter().position(|value| value == line)
         {
@@ -883,15 +902,17 @@ impl PlayerPage {
         }
     }
 
-    /// The subtitles drawn as the focus of the size or timing menu says, for now (`settings` back: as saved).
+    /// The subtitles drawn as the focus of the size, timing or colour menu says, for now (else as saved).
     fn preview_subtitles(&mut self, settings: &super::settings::Settings) {
         self.subtitle_scale = settings.subtitle_scale();
         self.subtitle_delay_ms = settings.subtitle_delay_ms;
+        self.subtitle_colour = subtitle_colour_of(&settings.subtitle_colour);
         let Some(menu) = &self.menu else { return };
         let value = &menu.options[menu.focus];
         match menu.kind {
             MenuKind::SubtitleSize => self.subtitle_scale = subtitle_scale_of(value),
             MenuKind::SubtitleTiming => self.subtitle_delay_ms = value.parse().unwrap_or(0),
+            MenuKind::SubtitleColour => self.subtitle_colour = subtitle_colour_of(value),
             _ => {}
         }
     }
@@ -899,7 +920,7 @@ impl PlayerPage {
     fn menu_key(&mut self, key: Key, env: &mut Env) {
         let Some(menu) = self.menu.as_mut() else { return };
         let kind = menu.kind;
-        let sub = matches!(kind, MenuKind::SubtitleSize | MenuKind::SubtitleTiming);
+        let sub = matches!(kind, MenuKind::SubtitleSize | MenuKind::SubtitleTiming | MenuKind::SubtitleColour);
         match key {
             Key::Up | Key::Down => {
                 menu.focus = if key == Key::Up {
@@ -916,13 +937,14 @@ impl PlayerPage {
                 let (value, changed) = (menu.options[menu.focus].clone(), menu.focus != menu.selected);
                 self.menu = None;
                 match value.as_str() {
-                    SIZE_LINE if kind == MenuKind::Subtitles => self.open_subtitle_menu(MenuKind::SubtitleSize, env.state),
-                    TIMING_LINE if kind == MenuKind::Subtitles => self.open_subtitle_menu(MenuKind::SubtitleTiming, env.state),
+                    SIZE_LINE if kind == MenuKind::SubtitleStyle => self.open_subtitle_menu(MenuKind::SubtitleSize, env.state),
+                    TIMING_LINE if kind == MenuKind::SubtitleStyle => self.open_subtitle_menu(MenuKind::SubtitleTiming, env.state),
+                    COLOUR_LINE if kind == MenuKind::SubtitleStyle => self.open_subtitle_menu(MenuKind::SubtitleColour, env.state),
                     _ if sub => {
                         if changed {
                             self.choose(kind, value, env);
                         }
-                        self.back_to_subtitles(kind, env.state);
+                        self.back_to_style(kind, env.state);
                     }
                     _ if changed => self.choose(kind, value, env),
                     _ => {}
@@ -932,7 +954,7 @@ impl PlayerPage {
             Key::Back if sub => {
                 self.menu = None;
                 self.preview_subtitles(&env.state.settings);
-                self.back_to_subtitles(kind, env.state);
+                self.back_to_style(kind, env.state);
             }
             Key::Back | Key::Left | Key::Right => {
                 self.menu = None;
@@ -966,6 +988,12 @@ impl PlayerPage {
                 env.state.settings.save();
                 self.subtitle_delay_ms = env.state.settings.subtitle_delay_ms;
             }
+            MenuKind::SubtitleColour => {
+                self.subtitle_colour = subtitle_colour_of(&value);
+                env.state.settings.subtitle_colour = value;
+                env.state.settings.save();
+            }
+            MenuKind::SubtitleStyle => {}
             MenuKind::Quality => {
                 let (height, adaptive) = (max_height(&value), value == "adaptive");
                 env.state.settings.video_quality = value;
@@ -1074,10 +1102,10 @@ impl PlayerPage {
         let lowest = SCREEN_H - 72.0 - (SCREEN_H - 72.0 - self.y(TITLE_Y) + 32.0) * self.shown;
         let first = lowest - line_h * bottom_lines.len() as f32;
         for (index, line) in bottom_lines.iter().enumerate() {
-            outlined(ui, line, size, first + index as f32 * line_h);
+            outlined(ui, line, size, first + index as f32 * line_h, self.subtitle_colour);
         }
         for (index, line) in top_lines.iter().enumerate() {
-            outlined(ui, line, size, 64.0 + index as f32 * line_h);
+            outlined(ui, line, size, 64.0 + index as f32 * line_h, self.subtitle_colour);
         }
     }
 
@@ -1154,21 +1182,12 @@ impl PlayerPage {
                 Control::PlayPause => (Icon::Pause, false),
                 Control::Next => (Icon::NextEpisode, false),
                 Control::Subtitles => (Icon::Bubble, false),
+                Control::SubtitleStyle => (Icon::TextSize, false),
                 Control::Audio => (Icon::Speaker, false),
                 Control::Quality => (Icon::Gear, false),
             };
             let (row_y, button) = (self.y(ROW_Y), self.size(BUTTON));
             draw_button(ui, cx, row_y + button / 2.0, button, icon, focused, selected, k);
-            // its name, like tvOS: under it once the focus rests there
-            if focused && self.focus_at.elapsed() >= NAME_AFTER && self.menu.is_none() {
-                let name = control.name(paused);
-                let size = self.size(20.0);
-                let w = ui.gfx.measure(Font::SemiBold, size, name);
-                let x = (cx - w / 2.0).clamp(SIDE - 20.0, SCREEN_W - SIDE + 20.0 - w);
-                let y = row_y + button + self.size(7.0);
-                ui.gfx.text(Font::SemiBold, size, x + 1.0, y + 1.0, name, Color(0.0, 0.0, 0.0, 0.6 * k), None);
-                ui.gfx.text(Font::SemiBold, size, x, y, name, TEXT.alpha(0.92 * k), None);
-            }
         }
     }
 
@@ -1208,13 +1227,17 @@ impl PlayerPage {
 
     fn draw_menu(&self, ui: &mut Ui, menu: &Menu, state: &State) {
         let control = match menu.kind {
-            MenuKind::Subtitles | MenuKind::SubtitleSize | MenuKind::SubtitleTiming => Control::Subtitles,
+            MenuKind::Subtitles => Control::Subtitles,
+            MenuKind::SubtitleStyle | MenuKind::SubtitleSize | MenuKind::SubtitleTiming | MenuKind::SubtitleColour => {
+                Control::SubtitleStyle
+            }
             MenuKind::Audio => Control::Audio,
             MenuKind::Quality => Control::Quality,
         };
         let title = match menu.kind {
             MenuKind::SubtitleSize => t("Subtitle size"),
             MenuKind::SubtitleTiming => t("Subtitle timing"),
+            MenuKind::SubtitleColour => t("Subtitle colour"),
             _ => control.name(false),
         };
         let cx = self.layout().iter().find(|(c, _)| *c == control).map_or(SCREEN_W - SIDE, |(_, x)| *x);
@@ -1228,6 +1251,9 @@ impl PlayerPage {
             TIMING_LINE => {
                 let ms = state.settings.subtitle_delay_ms.to_string();
                 subtitle_delays().into_iter().find(|(v, _)| *v == ms).map(|(_, label)| label)
+            }
+            COLOUR_LINE => {
+                subtitle_colours().into_iter().find(|(v, _)| *v == state.settings.subtitle_colour).map(|(_, label)| label)
             }
             _ => None,
         };
@@ -1358,6 +1384,7 @@ impl Page for PlayerPage {
         self.wanted.drawn = env.state.settings.subtitles != "hardsub";
         self.subtitle_scale = env.state.settings.subtitle_scale();
         self.subtitle_delay_ms = env.state.settings.subtitle_delay_ms;
+        self.subtitle_colour = subtitle_colour_of(&env.state.settings.subtitle_colour);
         if self.card.kind == Kind::Episode {
             self.send(env.worker, Command::EpisodeRating(self.card.id.clone()));
         }
@@ -1463,13 +1490,13 @@ impl Page for PlayerPage {
             if spot.area == MENU_AREA && spot.index < menu.options.len() && menu.focus != spot.index {
                 menu.focus = spot.index;
                 menu.keep_in_view();
-                if matches!(menu.kind, MenuKind::SubtitleSize | MenuKind::SubtitleTiming) {
-                    // as the arrows do: the subtitles show it
-                    let value = menu.options[menu.focus].clone();
-                    match menu.kind {
-                        MenuKind::SubtitleSize => self.subtitle_scale = subtitle_scale_of(&value),
-                        _ => self.subtitle_delay_ms = value.parse().unwrap_or(0),
-                    }
+                let value = menu.options[menu.focus].clone();
+                // as the arrows do: the subtitles show it
+                match menu.kind {
+                    MenuKind::SubtitleSize => self.subtitle_scale = subtitle_scale_of(&value),
+                    MenuKind::SubtitleTiming => self.subtitle_delay_ms = value.parse().unwrap_or(0),
+                    MenuKind::SubtitleColour => self.subtitle_colour = subtitle_colour_of(&value),
+                    _ => {}
                 }
             }
             return;
@@ -1800,7 +1827,7 @@ impl Page for PlayerPage {
         if self.demo {
             draw_demo_picture(ui);
         }
-        if self.jump.is_none() && !still_seeking {
+        if self.jump.is_none() && subtitles_follow(self.seeking, status.position) {
             let at = subtitle_time(smooth_position(self.clock, status.state == PlayState::Playing, now), self.subtitle_delay_ms);
             self.draw_subtitles(ui, at);
         }
@@ -1875,15 +1902,15 @@ fn subtitle_change(tracks: &Tracks, value: &str, drawn: bool) -> SubtitleChange 
     }
 }
 
-/// A line centred across the picture at `y`, in white over a dark outline (readable on any picture).
-fn outlined(ui: &mut Ui, text: &str, size: f32, y: f32) {
+/// A line centred across the picture at `y`, in `fill` over a dark outline (readable on any picture).
+fn outlined(ui: &mut Ui, text: &str, size: f32, y: f32, fill: Color) {
     let w = ui.gfx.measure(Font::SemiBold, size, text);
     let x = (SCREEN_W - w) / 2.0;
     let edge = Color(0.0, 0.0, 0.0, 0.85);
     for (dx, dy) in [(-2.5, 0.0), (2.5, 0.0), (0.0, -2.5), (0.0, 2.5), (-1.8, -1.8), (1.8, -1.8), (-1.8, 1.8), (1.8, 1.8)] {
         ui.gfx.text(Font::SemiBold, size, x + dx, y + dy, text, edge, None);
     }
-    ui.gfx.text(Font::SemiBold, size, x, y, text, Color(1.0, 1.0, 1.0, 1.0), None);
+    ui.gfx.text(Font::SemiBold, size, x, y, text, fill, None);
 }
 
 /// The time the subtitles are looked up at: `delay_ms` later shows them later (they're looked up as of earlier).
@@ -1910,6 +1937,21 @@ fn jump_step(held: Duration, seeing: bool, duration: Duration) -> u64 {
     // a tenth of the video, but never under the first steps (a short clip still moves)
     let step = step.min((duration.as_secs() / 10).max(2 * JUMP_FIRST));
     if seeing { step } else { step.min(JUMP_BLIND_MAX) }
+}
+
+/// How far before a seek's target the picture can start: it starts on the keyframe before it (segments are a few
+/// seconds long).
+const KEYFRAME_SLACK: Duration = Duration::from_secs(10);
+
+/// Whether the subtitles can go by the position the player reports: not while it still reports where the picture
+/// was before a seek. Unlike the bar, they don't wait for it to come within `SEEK_NEAR` of the target: the picture
+/// starts on the keyframe before it, often further back than that, and the line it's in is the one to show (they
+/// used to stay away for up to `SEEK_HOLD`, past the end of most lines).
+fn subtitles_follow(seeking: Option<(Duration, Instant)>, reported: Duration) -> bool {
+    match seeking {
+        Some((target, _)) => reported + KEYFRAME_SLACK >= target && reported <= target + SEEK_NEAR,
+        None => true,
+    }
 }
 
 /// Where the bar shows the picture: the target of a seek not yet taken in (`seeking`), until the player reports a
@@ -1975,10 +2017,12 @@ fn max_height(quality: &str) -> u32 {
 fn option_name(kind: MenuKind, value: &str) -> String {
     let named = |list: Vec<(String, String)>| list.into_iter().find(|(v, _)| v == value).map_or_else(|| value.to_string(), |(_, l)| l);
     match kind {
-        MenuKind::Subtitles if value == SIZE_LINE => t("Subtitle size").into(),
-        MenuKind::Subtitles if value == TIMING_LINE => t("Subtitle timing").into(),
+        MenuKind::SubtitleStyle if value == SIZE_LINE => t("Subtitle size").into(),
+        MenuKind::SubtitleStyle if value == TIMING_LINE => t("Subtitle timing").into(),
+        MenuKind::SubtitleStyle => t("Subtitle colour").into(),
         MenuKind::SubtitleSize => named(subtitle_sizes()),
         MenuKind::SubtitleTiming => named(subtitle_delays()),
+        MenuKind::SubtitleColour => named(subtitle_colours()),
         MenuKind::Subtitles if value == "off" => t("Off").into(),
         MenuKind::Subtitles | MenuKind::Audio => language_name(value),
         MenuKind::Quality if value == "adaptive" => t("Auto").into(),
@@ -2078,6 +2122,40 @@ mod tests {
         assert!(page.menu.is_none(), "a click on the picture closes the menu");
         assert_eq!(page.subtitle_scale, 1.0, "and the size goes back as it was");
         assert_eq!(env.state.settings.subtitle_size, "normal");
+    }
+
+    #[test]
+    fn after_a_seek_the_subtitles_follow_the_picture_from_its_keyframe() {
+        let target = Duration::from_secs(812);
+        let seeking = Some((target, Instant::now()));
+        // the picture starts on the keyframe 3.6 s before: before, nothing showed until the bar's 3 s hold ran out
+        assert!(subtitles_follow(seeking, Duration::from_millis(808_400)));
+        assert!(subtitles_follow(seeking, target));
+        assert!(!subtitles_follow(seeking, Duration::from_secs(700)), "where it was before the seek: not yet");
+        assert!(!subtitles_follow(seeking, Duration::from_secs(900)));
+        assert!(subtitles_follow(None, Duration::from_secs(700)));
+    }
+
+    #[test]
+    fn the_subtitle_settings_button_has_size_timing_and_colour() {
+        let (worker, _commands, _events) = Worker::detached();
+        let mut state = state();
+        let mut page = PlayerPage::new(episode("E1"));
+        let mut env = Env { worker: &worker, state: &mut state };
+        page.open_menu(MenuKind::SubtitleStyle, env.state);
+        let menu = page.menu.as_ref().unwrap();
+        assert_eq!(menu.options, [SIZE_LINE, TIMING_LINE, COLOUR_LINE]);
+        assert_eq!(menu.focus, 0, "nothing ticked: the focus starts at the top");
+        page.menu_key(Key::Down, &mut env);
+        page.menu_key(Key::Down, &mut env);
+        page.menu_key(Key::Ok, &mut env);
+        assert_eq!(page.menu.as_ref().unwrap().kind, MenuKind::SubtitleColour);
+        page.menu_key(Key::Down, &mut env);
+        assert_eq!(page.subtitle_colour, subtitle_colour_of("yellow"), "the subtitles show it as it's focused");
+        page.menu_key(Key::Ok, &mut env);
+        assert_eq!(env.state.settings.subtitle_colour, "yellow", "kept");
+        let menu = page.menu.as_ref().unwrap();
+        assert_eq!((menu.kind, menu.focus), (MenuKind::SubtitleStyle, 2), "back on the colour line");
     }
 
     #[test]
