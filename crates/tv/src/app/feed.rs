@@ -11,9 +11,10 @@ use crate::gfx::{Color, Font, Rect};
 use crate::platform::Key;
 
 use super::i18n::{Text, t};
+use super::pointer::Spot;
 use super::theme::*;
 use super::worker::Command;
-use super::ui::{Backdrop, CARD_PICTURE, HeroSize, HeroView, Shade, Ui, row_scroll};
+use super::ui::{Backdrop, CARD_PICTURE, HeroSize, HeroView, Shade, Ui, row_arrow_spots, row_scroll};
 
 pub struct FeedRow {
     pub title: Text,
@@ -125,6 +126,17 @@ impl Feed {
             row.requested = false;
             row.failures += 1;
             row.retry_at = Some(now + retry_delay(row.failures));
+        }
+    }
+
+    /// The pointer is on a card of the row in view (`spot.row`, `spot.index`).
+    pub fn hover(&mut self, spot: Spot) {
+        if spot.row != self.row {
+            return;
+        }
+        if let Some(row) = self.rows.get_mut(spot.row) {
+            let len = row.cards.as_ref().map_or(0, |cards| cards.len());
+            row.focus = spot.index.min(len.saturating_sub(1));
         }
     }
 
@@ -280,6 +292,9 @@ impl Feed {
                     for (slot, card) in cards.iter().enumerate().skip(first.saturating_sub(1)).take(7) {
                         let x = CARD_X + slot as f32 * CARD_STEP - row.scroll;
                         let is_focus = focused && index == self.row && slot == row.focus;
+                        if index == self.row {
+                            ui.hit(Rect::new(x, cards_y, CARD_W, CARD_H + 84.0), Spot::new(0, index, slot));
+                        }
                         ui.card(card, Rect::new(x, cards_y, CARD_W, CARD_H), is_focus, 1.0);
                     }
                     // pictures a card ahead load before they slide in
@@ -293,6 +308,14 @@ impl Feed {
             }
         }
         ui.gfx.clip(None);
+        if let Some(row) = self.rows.get(self.row)
+            && let Some(cards) = &row.cards
+            && (self.row_pos - self.row as f32).abs() < 0.05
+        {
+            let (left, right) = row_arrow_spots(cards.len(), row.scroll, CARD_STEP, 4, 3);
+            let spot = |index: usize| Spot::new(0, self.row, index);
+            ui.row_arrows(SHELF_TOP + 60.0 + CARD_H / 2.0, left.map(spot), right.map(spot));
+        }
         // the cards of the rows above and below, before Up or Down slides them in
         for row in [self.row.checked_sub(1), Some(self.row + 1)].into_iter().flatten().filter_map(|i| self.rows.get(i)) {
             let first = (row.scroll / CARD_STEP) as usize;

@@ -13,11 +13,12 @@ use anyhow::{Context, Result, anyhow};
 use khronos_egl as egl;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{
-    wl_compositor, wl_keyboard, wl_output, wl_region, wl_registry, wl_seat, wl_shell, wl_shell_surface, wl_surface,
+    wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_region, wl_registry, wl_seat, wl_shell, wl_shell_surface,
+    wl_surface,
 };
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
 
-use super::{App, Key};
+use super::{App, Input, Key};
 use crate::gfx::{GlFlavor, Renderer};
 
 #[allow(dead_code, non_camel_case_types, non_upper_case_globals, clippy::all)]
@@ -48,7 +49,22 @@ pub mod foreign {
     wayland_scanner::generate_client_code!("protocols/webos-foreign.xml");
 }
 
+#[allow(dead_code, non_camel_case_types, non_upper_case_globals, clippy::all)]
+pub mod input {
+    use wayland_client;
+    use wayland_client::protocol::*;
+
+    pub mod __interfaces {
+        use wayland_client::protocol::__interfaces::*;
+        wayland_scanner::generate_interfaces!("protocols/webos-input-manager.xml");
+    }
+    use self::__interfaces::*;
+
+    wayland_scanner::generate_client_code!("protocols/webos-input-manager.xml");
+}
+
 use foreign::wl_webos_exported::{self, WlWebosExported};
+use input::wl_webos_input_manager::{self, WlWebosInputManager};
 use foreign::wl_webos_foreign::WlWebosForeign;
 use shell::wl_webos_shell::WlWebosShell;
 use shell::wl_webos_shell_surface::{self, WlWebosShellSurface};
@@ -63,8 +79,15 @@ const AT_REST: Duration = Duration::from_millis(250);
 
 #[derive(Default)]
 struct State {
-    keys: Vec<Key>,
+    input: Vec<Input>,
     keyboards: Vec<wl_keyboard::WlKeyboard>,
+    pointers: Vec<wl_pointer::WlPointer>,
+    /// UI pixels per surface pixel (the surface may be drawn smaller or bigger than 1920x1080)
+    pointer_scale: f32,
+    /// the wheel's turn not yet a whole notch, for a compositor that sends no notches
+    wheel: f64,
+    /// the compositor sends notches (wl_pointer 5): the turn's raw values are left alone
+    notches: bool,
     /// the screen's current mode, from wl_output
     output: Option<(i32, i32)>,
     closed: bool,
@@ -88,6 +111,8 @@ pub fn run(mut app: impl App + 'static) -> Result<()> {
     let core_shell: wl_shell::WlShell = globals.bind(&qh, 1..=1, ()).context("wl_shell")?;
     let shell: WlWebosShell = globals.bind(&qh, 1..=1, ()).context("wl_webos_shell")?;
     let foreign: Option<WlWebosForeign> = globals.bind(&qh, 1..=1, ()).ok();
+    // tells when the pointer hides (the remote's arrows) and shows again
+    let input_manager: Option<WlWebosInputManager> = globals.bind(&qh, 1..=1, ()).ok();
     // the remote may sit on a seat of its own: take every one
     let mut seats = Vec::new();
     let mut outputs = Vec::new();
@@ -116,7 +141,7 @@ pub fn run(mut app: impl App + 'static) -> Result<()> {
     shell_surface.set_state(wl_webos_shell_surface::State::Fullscreen as u32);
     surface.commit();
 
-    let mut state = State::default();
+    let mut state = State { pointer_scale: 1.0, ..State::default() };
     queue.roundtrip(&mut state).context("first roundtrip")?;
 
     // EGL on the surface
@@ -139,6 +164,7 @@ pub fn run(mut app: impl App + 'static) -> Result<()> {
     // the size the settings ask for (CRUNCHY_SIZE=WxH or /tmp/crunchy-size override it)
     let forced = forced_size();
     let (mut width, mut height) = forced.unwrap_or_else(super::surface_size_wanted);
+    state.pointer_scale = WIDTH as f32 / width as f32;
     eprintln!("crunchy: output {:?}, drawing at {width}x{height}", state.output);
     let window = wayland_egl::WlEglSurface::new(surface.id(), width, height).context("wl_egl_window")?;
     let egl_surface = unsafe { egl.create_window_surface(display, config, window.ptr() as egl::NativeWindowType, None) }
@@ -212,11 +238,12 @@ pub fn run(mut app: impl App + 'static) -> Result<()> {
             (width, height) = super::surface_size_wanted();
             window.resize(width, height, 0, 0);
             renderer.resize(width as u32, height as u32);
+            state.pointer_scale = WIDTH as f32 / width as f32;
             eprintln!("crunchy: drawing at {width}x{height}");
         }
-        let keys = std::mem::take(&mut state.keys);
+        let input = std::mem::take(&mut state.input);
         let drawing_from = std::time::Instant::now();
-        if !app.frame(&mut renderer, &keys) {
+        if !app.frame(&mut renderer, &input) {
             break;
         }
         let swapping_from = std::time::Instant::now();
@@ -227,7 +254,7 @@ pub fn run(mut app: impl App + 'static) -> Result<()> {
         if frames < 2 {
             eprintln!("crunchy: frame {frames} drawn, swapping");
         }
-        unchanged = if renderer.presented || !keys.is_empty() { 0 } else { unchanged.saturating_add(1) };
+        unchanged = if renderer.presented || !input.is_empty() { 0 } else { unchanged.saturating_add(1) };
         if renderer.presented {
             // blocks until the next vblank: the frame pacing
             egl.swap_buffers(display, egl_surface)?;
@@ -270,6 +297,7 @@ pub fn run(mut app: impl App + 'static) -> Result<()> {
     drop(window_role);
     drop(seats);
     drop(outputs);
+    drop(input_manager);
     Ok(())
 }
 
@@ -438,6 +466,10 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
                 if capabilities.contains(wl_seat::Capability::Keyboard) {
                     state.keyboards.push(seat.get_keyboard(qh, ()));
                 }
+                // the Magic Remote; the compositor draws the cursor itself
+                if capabilities.contains(wl_seat::Capability::Pointer) {
+                    state.pointers.push(seat.get_pointer(qh, ()));
+                }
             }
             wl_seat::Event::Name { name } => eprintln!("crunchy: seat {:?} is {name}", seat.id()),
             _ => {}
@@ -451,7 +483,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
             wl_keyboard::Event::Key { key, state: WEnum::Value(wl_keyboard::KeyState::Pressed), .. } => {
                 let mapped = map_key(key);
                 eprintln!("crunchy: key {key} -> {mapped:?}");
-                state.keys.push(mapped);
+                state.input.push(Input::Key(mapped));
             }
             wl_keyboard::Event::Key { key, state: WEnum::Value(wl_keyboard::KeyState::Released), .. } => {
                 crunchy_player::debug_log!("crunchy: key {key} let go");
@@ -462,4 +494,65 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
             _ => {}
         }
     }
+}
+
+/// BTN_LEFT: the Magic Remote's OK while the pointer shows.
+const BUTTON_LEFT: u32 = 0x110;
+/// How much of the wheel's raw turn is a notch, where the compositor doesn't count notches itself.
+const WHEEL_NOTCH: f64 = 10.0;
+
+impl Dispatch<wl_pointer::WlPointer, ()> for State {
+    fn event(state: &mut Self, _: &wl_pointer::WlPointer, event: wl_pointer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        let at = |x: f64, y: f64, scale: f32| Input::Move(x as f32 * scale, y as f32 * scale);
+        match event {
+            wl_pointer::Event::Enter { surface_x, surface_y, .. } => {
+                crunchy_player::debug_log!("crunchy: pointer in at {surface_x:.0},{surface_y:.0}");
+                state.input.push(at(surface_x, surface_y, state.pointer_scale));
+            }
+            wl_pointer::Event::Motion { surface_x, surface_y, .. } => {
+                // a burst of motion between two frames: only where it ended matters
+                if let Some(Input::Move(..)) = state.input.last() {
+                    state.input.pop();
+                }
+                state.input.push(at(surface_x, surface_y, state.pointer_scale));
+            }
+            wl_pointer::Event::Leave { .. } => {
+                crunchy_player::debug_log!("crunchy: pointer out");
+                state.input.push(Input::Leave);
+            }
+            wl_pointer::Event::Button { button, state: WEnum::Value(wl_pointer::ButtonState::Pressed), .. } => {
+                eprintln!("crunchy: pointer button {button:#x}");
+                if button == BUTTON_LEFT {
+                    state.input.push(Input::Click);
+                }
+            }
+            wl_pointer::Event::AxisDiscrete { axis: WEnum::Value(wl_pointer::Axis::VerticalScroll), discrete } => {
+                state.notches = true;
+                state.input.push(Input::Wheel(discrete));
+            }
+            wl_pointer::Event::Axis { axis: WEnum::Value(wl_pointer::Axis::VerticalScroll), value, .. } if !state.notches => {
+                state.wheel += value;
+                let notches = (state.wheel / WHEEL_NOTCH).trunc();
+                if notches != 0.0 {
+                    state.wheel -= notches * WHEEL_NOTCH;
+                    state.input.push(Input::Wheel(notches as i32));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<WlWebosInputManager, ()> for State {
+    fn event(state: &mut Self, _: &WlWebosInputManager, event: wl_webos_input_manager::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        let wl_webos_input_manager::Event::CursorVisibility { visibility, .. } = event;
+        crunchy_player::debug_log!("crunchy: cursor {}", if visibility != 0 { "shown" } else { "hidden" });
+        if visibility == 0 {
+            state.input.push(Input::Leave);
+        }
+    }
+}
+
+impl Dispatch<input::wl_webos_seat::WlWebosSeat, ()> for State {
+    fn event(_: &mut Self, _: &input::wl_webos_seat::WlWebosSeat, _: input::wl_webos_seat::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
 }

@@ -13,6 +13,7 @@ use crate::platform::Key;
 use super::alert::{Alert, AlertAction};
 use super::i18n::{self, Lang, Text, t, tr};
 use super::languages::language_name;
+use super::pointer::{self, Spot};
 use super::theme::*;
 use super::topbar::Tab;
 use super::ui::Ui;
@@ -23,7 +24,7 @@ use super::{Env, Nav, Page, State};
 #[serde(default)]
 pub struct Settings {
     #[serde(skip)]
-    path: PathBuf,
+    pub(crate) path: PathBuf,
     /// adaptive (follows the network, up to 1080p: Crunchyroll has nothing taller), 1080p, 720p, 480p, 360p, 240p
     pub video_quality: String,
     /// softsub (drawn by the app where its font has the language, else burned in) or hardsub (always burned in)
@@ -226,13 +227,31 @@ fn delay_label(ms: i32) -> String {
 impl Settings {
     /// How much bigger than normal drawn subtitles are.
     pub fn subtitle_scale(&self) -> f32 {
-        match self.subtitle_size.as_str() {
-            "small" => 0.8,
-            "large" => 1.25,
-            "huge" => 1.5,
-            _ => 1.0,
-        }
+        subtitle_scale_of(&self.subtitle_size)
     }
+}
+
+/// How much bigger than normal a subtitle size is.
+pub fn subtitle_scale_of(size: &str) -> f32 {
+    match size {
+        "small" => 0.8,
+        "large" => 1.25,
+        "huge" => 1.5,
+        _ => 1.0,
+    }
+}
+
+/// Subtitle size's choices (as stored, as named), here and in the player's menu.
+pub fn subtitle_sizes() -> Vec<(String, String)> {
+    [("small", t("Small")), ("normal", t("Normal")), ("large", t("Large")), ("huge", t("Extra large"))]
+        .iter()
+        .map(|(value, label)| (value.to_string(), label.to_string()))
+        .collect()
+}
+
+/// Subtitle timing's choices, here and in the player's menu.
+pub fn subtitle_delays() -> Vec<(String, String)> {
+    SUBTITLE_DELAYS.iter().map(|ms| (ms.to_string(), delay_label(*ms))).collect()
 }
 
 const CONTENT_LANGUAGES: [&str; 11] =
@@ -271,8 +290,8 @@ fn options(row: Row, state: &State) -> Vec<(String, String)> {
         Row::Subtitles => pairs(&[("hardsub", t("Burned into the video (Hardsub)")), ("softsub", t("Drawn by the app (Softsub)"))]),
         Row::Previews => pairs(&[("yes", t("Yes")), ("no", t("No"))]),
         Row::SkipFor => [5, 10, 15, 30].iter().map(|seconds| (seconds.to_string(), tr!("{} seconds", seconds))).collect(),
-        Row::SubtitleSize => pairs(&[("small", t("Small")), ("normal", t("Normal")), ("large", t("Large")), ("huge", t("Extra large"))]),
-        Row::SubtitleTiming => SUBTITLE_DELAYS.iter().map(|ms| (ms.to_string(), delay_label(*ms))).collect(),
+        Row::SubtitleSize => subtitle_sizes(),
+        Row::SubtitleTiming => subtitle_delays(),
         Row::FirstRow => pairs(&[("suggestions", t("Suggestions")), ("continue", t("Continue watching"))]),
         Row::Interface => pairs(&[("full", t("Full")), ("lite", t("Lite"))]),
         Row::ControlsSize => pairs(&[("normal", t("Normal")), ("small", t("Small"))]),
@@ -426,6 +445,20 @@ impl Page for SettingsPage {
 
     fn event(&mut self, _event: &Event, _env: &mut Env) {}
 
+    /// The pointer: a setting (area 0) or one of the open setting's options (area 1).
+    fn hover(&mut self, spot: Spot) {
+        match (&mut self.open, spot.area) {
+            (Some((_, focus, _)), 1) => *focus = spot.index,
+            (None, 0) => self.focus = spot.index,
+            _ => {}
+        }
+    }
+
+    fn click(&mut self, spot: Spot, _at: (f32, f32), env: &mut Env) -> Option<Nav> {
+        // a click beside the open options closes them
+        (self.open.is_some() && spot.area != 1).then(|| self.key(Key::Back, env))
+    }
+
     fn key(&mut self, key: Key, env: &mut Env) -> Nav {
         if let Some((row, focus, _)) = self.open.as_mut() {
             let count = options(*row, env.state).len();
@@ -494,13 +527,14 @@ impl Page for SettingsPage {
             let list = options(*row, state);
             let current = value(*row, state);
             let target = (*focus as f32 * (ROW_H + ROW_GAP) + SECTION_TITLE - (list_bottom - list_top) / 2.0).max(0.0);
-            *scroll = approach(*scroll, target, ui.dt, 14.0);
+            *scroll = approach(*scroll, pointer::follow(*scroll, target), ui.dt, 14.0);
             let mut y = list_top - *scroll;
             section_title(ui, &row.label().to_uppercase(), y);
             y += SECTION_TITLE;
             for (index, (v, label)) in list.iter().enumerate() {
                 let look = focused && index == *focus;
                 let r = row_rect(y, look);
+                ui.hit(row_rect(y, false), Spot::new(1, 0, index));
                 draw_row_box(ui, r, look);
                 let ink = if look { BG } else { TEXT };
                 ui.gfx.text(Font::Regular, 25.0, r.x + 26.0, r.y + 23.0, label, ink, Some(r.w - 100.0));
@@ -526,7 +560,7 @@ impl Page for SettingsPage {
                 y += SECTION_GAP;
             }
             let target = (focus_y - (list_bottom - list_top) / 2.0 + ROW_H).clamp(0.0, (y - list_bottom).max(0.0));
-            self.scroll = approach(self.scroll, target, ui.dt, 14.0);
+            self.scroll = approach(self.scroll, pointer::follow(self.scroll, target), ui.dt, 14.0);
             let mut y = list_top - self.scroll;
             let mut index = 0;
             for (title, rows) in sections() {
@@ -535,6 +569,7 @@ impl Page for SettingsPage {
                 for row in rows {
                     let look = focused && index == self.focus;
                     let r = row_rect(y, look);
+                    ui.hit(row_rect(y, false), Spot::new(0, 0, index));
                     draw_row_box(ui, r, look);
                     let ink = if look { BG } else { TEXT };
                     let soft = if look { Color(0.043, 0.043, 0.055, 0.62) } else { MUTED };

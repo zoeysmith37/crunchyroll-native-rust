@@ -7,10 +7,12 @@ use crunchy_core::content::{Hero, MusicRow};
 
 use crate::platform::Key;
 
-use super::controls::{FieldNav, SearchField};
+use super::controls::{FIELD_AREA, FieldNav, SearchField};
 use super::feed::{Feed, FeedNav, FeedRow};
-use super::grid::{CardGrid, GridNav, Subtitle};
+use super::grid::{CARD_AREA, CardGrid, GridNav, Subtitle};
 use super::i18n::Text;
+use super::keyboard::KEY_AREA;
+use super::pointer::Spot;
 use super::ui::Ui;
 use super::worker::{Command, Event, Query};
 use super::{Env, Nav, Page, State};
@@ -113,6 +115,43 @@ impl Page for MusicPage {
             return true;
         }
         false
+    }
+
+    fn hover(&mut self, spot: Spot) {
+        self.grab = false;
+        if self.field.keyboard.is_some() {
+            if spot.area == KEY_AREA {
+                self.field.hover(spot);
+            }
+            return;
+        }
+        match spot.area {
+            FIELD_AREA => self.zone = Zone::Field,
+            CARD_AREA => {
+                self.zone = Zone::Feed;
+                if let Some(grid) = self.results.as_mut() {
+                    grid.hover(spot.index);
+                }
+            }
+            0 if self.results.is_none() => {
+                self.zone = Zone::Feed;
+                if let Some(feed) = self.feed.as_mut() {
+                    feed.hover(spot);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn click(&mut self, spot: Spot, _at: (f32, f32), env: &mut Env) -> Option<Nav> {
+        (self.field.keyboard.is_some() && spot.area != KEY_AREA).then(|| self.key(Key::Back, env))
+    }
+
+    fn wheel(&mut self, down: bool, _env: &mut Env) -> Option<Nav> {
+        if self.zone != Zone::Feed || self.field.keyboard.is_some() {
+            return None;
+        }
+        self.results.as_mut()?.wheel(down).map(|_| Nav::Stay)
     }
 
     fn key(&mut self, key: Key, _env: &mut Env) -> Nav {

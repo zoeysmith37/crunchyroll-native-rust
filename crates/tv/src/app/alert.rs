@@ -4,6 +4,7 @@ use crate::gfx::{Color, Font, Rect};
 use crate::platform::Key;
 
 use super::i18n::{Text, t};
+use super::pointer::Spot;
 use super::theme::*;
 use super::ui::{Look, Ui};
 
@@ -38,6 +39,11 @@ impl Alert {
 
     fn buttons(&self) -> Vec<&'static str> {
         if self.action == AlertAction::Close { vec![t("OK")] } else { vec![t("Cancel"), t("OK")] }
+    }
+
+    /// The pointer is on a button.
+    pub fn hover(&mut self, spot: Spot) {
+        self.focus = spot.index.min(self.buttons().len() - 1);
     }
 
     pub fn key(&mut self, key: Key) -> Choice {
@@ -81,6 +87,7 @@ impl Alert {
         y += 36.0;
         let mut x = 960.0 - buttons_w / 2.0;
         for (index, label) in buttons.iter().enumerate() {
+            ui.hit(Rect::new(x, y, widths[index], 64.0), Spot::new(0, 0, index));
             ui.pill(x, y, 64.0, label, None, 23.0, Look::new(index == self.focus, false));
             x += widths[index] + 16.0;
         }

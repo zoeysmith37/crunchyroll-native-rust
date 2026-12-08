@@ -9,8 +9,9 @@ use crate::platform::Key;
 
 use super::alert::{Alert, AlertAction};
 use super::i18n::{Text, t};
-use super::keyboard::{self, Keyboard, Outcome};
+use super::keyboard::{self, KEY_AREA, Keyboard, Outcome};
 use super::languages::language_name;
+use super::pointer::{self, Spot};
 use super::signin::AVATAR_PICTURE;
 use super::theme::*;
 use super::ui::{Look, Ui};
@@ -73,6 +74,8 @@ pub struct ProfileEdit {
     focus: usize,
     /// a row's options open, with the focus
     open: Option<(Row, usize)>,
+    /// the first of the open options in view
+    open_first: usize,
     keyboard: Option<Keyboard>,
     picker: Option<Picker>,
     albums: Vec<Album>,
@@ -108,6 +111,7 @@ impl ProfileEdit {
             profile,
             focus: 0,
             open: None,
+            open_first: 0,
             keyboard: None,
             picker: None,
             albums: Vec::new(),
@@ -292,6 +296,51 @@ impl Page for ProfileEdit {
         self.done
     }
 
+    /// The pointer: a row (area 0), an open row's option (1), an album (2) or an avatar (3) of the picker, a key.
+    fn hover(&mut self, spot: Spot) {
+        if self.saving {
+            return;
+        }
+        if let Some(picker) = self.picker.as_mut() {
+            match spot.area {
+                2 if spot.index < self.albums.len() => {
+                    picker.on_albums = true;
+                    if picker.album != spot.index {
+                        picker.album = spot.index;
+                        picker.focus = 0;
+                    }
+                }
+                3 => {
+                    picker.on_albums = false;
+                    picker.focus = spot.index;
+                }
+                _ => {}
+            }
+            return;
+        }
+        if let Some(keyboard) = self.keyboard.as_mut() {
+            if spot.area == KEY_AREA {
+                keyboard.hover(spot);
+            }
+            return;
+        }
+        match (&mut self.open, spot.area) {
+            (Some((_, focus)), 1) => *focus = spot.index,
+            (None, 0) => self.focus = spot.index,
+            _ => {}
+        }
+    }
+
+    fn click(&mut self, spot: Spot, _at: (f32, f32), env: &mut Env) -> Option<Nav> {
+        // a click away from the keyboard or the open options closes them (as Back does); in the picker, on an album
+        // it's nothing more than choosing it
+        let away = (self.keyboard.is_some() && spot.area != KEY_AREA) || (self.open.is_some() && spot.area != 1);
+        if away {
+            return Some(self.key(Key::Back, env));
+        }
+        (self.picker.is_some() && spot.area == 2).then_some(Nav::Stay)
+    }
+
     fn key(&mut self, key: Key, env: &mut Env) -> Nav {
         if self.saving {
             // while it saves, only leaving: the answer then goes nowhere (the profiles reload either way)
@@ -398,12 +447,16 @@ impl Page for ProfileEdit {
                 _ => self.profile.subtitle_language.clone(),
             };
             let visible = ((1080.0 - 200.0) / (ROW_H + ROW_GAP)) as usize;
-            let first = focus.saturating_sub(visible / 2).min(list.len().saturating_sub(visible));
+            let last_first = list.len().saturating_sub(visible);
+            // the list holds still under the pointer
+            let first = if pointer::led() { self.open_first } else { focus.saturating_sub(visible / 2) }.min(last_first);
+            self.open_first = first;
             ui.gfx.text(Font::Bold, 20.0, LIST_X + 36.0, 100.0, &row.label().to_uppercase(), DIM, None);
             for (index, (value, label)) in list.iter().enumerate().skip(first).take(visible) {
                 let y = 140.0 + (index - first) as f32 * (ROW_H + ROW_GAP);
                 let look = focused && index == focus;
                 let r = Rect::new(LIST_X + 12.0, y, LIST_W - 24.0, ROW_H);
+                ui.hit(r, Spot::new(1, 0, index));
                 ui.gfx.rect(if look { r.scaled(1.02) } else { r }, 14.0, if look { TEXT } else { Color(1.0, 1.0, 1.0, 0.07) });
                 let ink = if look { BG } else { TEXT };
                 ui.gfx.text(Font::Regular, 25.0, r.x + 26.0, r.y + 23.0, label, ink, Some(r.w - 100.0));
@@ -416,6 +469,7 @@ impl Page for ProfileEdit {
                 let y = top + index as f32 * (ROW_H + ROW_GAP);
                 let look = Look::new(focused && index == self.focus && self.keyboard.is_none(), false);
                 let r = Rect::new(LIST_X + 12.0, y, LIST_W - 24.0, ROW_H);
+                ui.hit(r, Spot::new(0, 0, index));
                 let action = matches!(row, Row::Save | Row::Delete);
                 let fill = if look.focused {
                     TEXT
@@ -449,7 +503,7 @@ impl Page for ProfileEdit {
         }
         if let Some(keyboard) = &self.keyboard {
             let w = Keyboard::width();
-            keyboard.draw(ui.gfx, (1920.0 - w) / 2.0, 1080.0 - keyboard::HEIGHT - 24.0, true);
+            keyboard.draw_in(ui, (1920.0 - w) / 2.0, 1080.0 - keyboard::HEIGHT - 24.0);
         }
     }
 }
@@ -463,7 +517,9 @@ fn draw_picker(ui: &mut Ui, albums: &[Album], picker: &mut Picker, current: &str
         if x > 1872.0 {
             break;
         }
-        x += ui.pill_plain(x, 120.0, 48.0, &album.title, None, 22.0, look) + 6.0;
+        let w = ui.pill_plain(x, 120.0, 48.0, &album.title, None, 22.0, look);
+        ui.hit(Rect::new(x, 120.0, w, 48.0), Spot::new(2, 0, index));
+        x += w + 6.0;
     }
     let Some(album) = albums.get(picker.album) else {
         ui.text_centered(Font::SemiBold, 28.0, 960.0, 400.0, t("Loading…"), DIM);
@@ -474,7 +530,8 @@ fn draw_picker(ui: &mut Ui, albums: &[Album], picker: &mut Picker, current: &str
     let step = 222.0;
     let top = 210.0;
     let row = picker.focus / cols;
-    picker.scroll = approach(picker.scroll, row.saturating_sub(2) as f32 * step, ui.dt, 14.0);
+    let target = row.saturating_sub(2) as f32 * step;
+    picker.scroll = approach(picker.scroll, pointer::follow(picker.scroll, target), ui.dt, 14.0);
     ui.gfx.clip(Some(Rect::new(0.0, top - 20.0, 1920.0, 1080.0 - top + 20.0)));
     for (index, avatar) in album.avatars.iter().enumerate() {
         let x = PAD + 20.0 + (index % cols) as f32 * step;
@@ -483,6 +540,7 @@ fn draw_picker(ui: &mut Ui, albums: &[Album], picker: &mut Picker, current: &str
             continue;
         }
         let mut r = Rect::new(x, y, size, size);
+        ui.hit(r.inset(-12.0), Spot::new(3, 0, index));
         let focused = !picker.on_albums && index == picker.focus;
         if focused {
             r = r.scaled(1.08);

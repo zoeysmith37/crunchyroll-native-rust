@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.3.0 — 2026-12-08
+
+### Added
+
+- **The Magic Remote's pointer works.** Pointing at something focuses it and a click (or OK while the pointer
+  shows) chooses it: cards, rows, tabs, the top bar and its menu, buttons, settings and their options, dropdowns, the
+  search keyboard, the profile picker and editor, the avatar picker, dialogs. The wheel scrolls (a grid a row a
+  notch). While the pointer is in use, lists hold still under it instead of sliding after the focus, and round arrows
+  at a row's ends page along it. A click beside an open keyboard, list or menu closes it. In the player, moving the
+  pointer brings the controls up, a click on the bar goes there, a click on the picture is play/pause, and the
+  buttons, menus and skip button can be clicked. The arrows hide the pointer and everything is as before.
+- **Subtitle size and timing in the player's subtitles menu**, under the languages: the subtitles change as the
+  focus (or the pointer) moves through the choices, OK keeps it (and saves it to Settings), Back puts it back.
+
+### Changed
+
+- The player's menus scroll only as far as the focus needs, instead of keeping it on their bottom line.
+
 ## 1.2.0 — 2026-12-08
 
 ### Added

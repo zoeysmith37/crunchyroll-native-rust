@@ -8,6 +8,7 @@ use crate::gfx::{Color, Font, Icon, Rect, Renderer};
 
 use super::i18n::{t, tr};
 use super::images::Images;
+use super::pointer::{Act, Hits, Spot};
 use super::theme::*;
 use super::worker::Worker;
 
@@ -24,6 +25,8 @@ pub struct Ui<'a> {
     pub t: f32,
     /// the account pays: no Premium badges
     pub premium: bool,
+    /// what this frame can be clicked on, and where the pointer is
+    pub hits: &'a mut Hits,
 }
 
 /// How a control looks: with the focus, chosen (the current tab, the season shown), or neither.
@@ -40,6 +43,45 @@ impl Look {
 }
 
 impl Ui<'_> {
+    /// `r` can be pointed at: hovering it focuses `spot`, clicking it is OK on it.
+    pub fn hit(&mut self, r: Rect, spot: Spot) {
+        self.hits.add(r, self.gfx.clipped, spot, Act::Focus);
+    }
+
+    pub fn hit_as(&mut self, r: Rect, spot: Spot, act: Act) {
+        self.hits.add(r, self.gfx.clipped, spot, act);
+    }
+
+    /// The pointer is on screen.
+    pub fn pointing(&self) -> bool {
+        self.hits.pointing()
+    }
+
+    /// The pointer is over `r`.
+    pub fn over(&self, r: Rect) -> bool {
+        self.hits.over(r)
+    }
+
+    /// While the pointer shows, round arrows at the ends of a row of things that scrolls sideways, for the parts out
+    /// of view: a click focuses `left` (or `right`) and lets the row slide to it. `y` is the middle of the row's
+    /// pictures.
+    pub fn row_arrows(&mut self, y: f32, left: Option<Spot>, right: Option<Spot>) {
+        if !self.pointing() {
+            return;
+        }
+        const D: f32 = 72.0;
+        for (spot, x, icon) in [(left, 12.0, Icon::Back), (right, 1920.0 - 12.0 - D, Icon::ChevronRight)] {
+            let Some(spot) = spot else { continue };
+            let r = Rect::new(x, y - D / 2.0, D, D);
+            let lit = self.over(r);
+            let r = if lit { r.scaled(1.1) } else { r };
+            let (fill, ink) = if lit { (TEXT, BG) } else { (Color(0.08, 0.08, 0.10, 0.86), TEXT) };
+            self.gfx.rect(r, r.w / 2.0, fill);
+            self.gfx.icon_centered(icon, r.x + r.w / 2.0, r.y + r.h / 2.0, 30.0, ink);
+            self.hit_as(r, spot, Act::Scroll);
+        }
+    }
+
     /// A soft pulse for placeholders.
     pub fn pulse(&self) -> f32 {
         0.55 + 0.45 * (0.5 + 0.5 * (self.t * 3.5).sin())
@@ -364,9 +406,20 @@ pub struct Backdrop {
     amount: f32,
 }
 
-/// A horizontal list that keeps the focus in place until `keep` items in, then slides.
+/// A horizontal list that keeps the focus in place until `keep` items in, then slides (not while the pointer moved
+/// the focus: [`super::pointer`]).
 pub fn row_scroll(current: f32, focus: usize, keep: usize, step: f32, dt: f32) -> f32 {
-    approach(current, focus.saturating_sub(keep) as f32 * step, dt, 16.0)
+    approach(current, super::pointer::follow(current, focus.saturating_sub(keep) as f32 * step), dt, 16.0)
+}
+
+/// The arrows for a row of `len` things `step` apart, scrolled by `scroll`, with `visible` of them in full view: the
+/// left one focuses the one just out of view to the left, the right one the one a page along (the focus held
+/// `keep` in from the left, as [`row_scroll`] holds it).
+pub fn row_arrow_spots(len: usize, scroll: f32, step: f32, visible: usize, keep: usize) -> (Option<usize>, Option<usize>) {
+    let first = (scroll / step).round().max(0.0) as usize;
+    let left = (first > 0).then(|| first - 1);
+    let right = (first + visible < len).then(|| (first + visible + keep).min(len - 1));
+    (left, right)
 }
 
 /// The three sizes of the block of text over art (the web app's HeroInfo).

@@ -79,7 +79,7 @@
     <event name="sensor_data">
       <description summary="sensor data from the seat">
         The gyroscope sensor data will be delivered only if the client
-        explicitly requested it via &quot;requeest_data&quot;.
+        explicitly requested it via 'requeest_data'.
       </description>
       <arg name="x" type="fixed"/>
       <arg name="y" type="fixed"/>
@@ -99,7 +99,7 @@
     <event name="sensor_data">
       <description summary="sensor data from the seat">
         The accelerometer sensor data will be delivered only if the client
-        explicitly requested it via &quot;request_data&quot;.
+        explicitly requested it via 'request_data'.
       </description>
       <arg name="x" type="fixed"/>
       <arg name="y" type="fixed"/>

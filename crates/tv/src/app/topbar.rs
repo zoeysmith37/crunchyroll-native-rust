@@ -9,6 +9,7 @@ use crate::gfx::{Color, Font, Icon, Rect};
 use crate::platform::Key;
 
 use super::i18n::{self, Text, t, tr};
+use super::pointer::Spot;
 use super::signin::AVATAR_PICTURE;
 use super::theme::*;
 use super::ui::{Look, Ui};
@@ -149,6 +150,23 @@ impl TopBar {
         self.menu.is_none() && self.items.get(self.focus) == Some(&Item::Tab(self.tab))
     }
 
+    /// The pointer is on a tab or the avatar (area 0, by position), or on the avatar menu's line (area 1).
+    pub fn hover(&mut self, spot: Spot) {
+        match spot.area {
+            0 if spot.index < self.items.len() => {
+                self.focus = spot.index;
+                self.menu = None;
+            }
+            1 if spot.index < MENU.len() && self.menu.is_some() => self.menu = Some(spot.index),
+            _ => {}
+        }
+    }
+
+    /// The focus went down to the page: the avatar's menu closes.
+    pub fn leave(&mut self) {
+        self.menu = None;
+    }
+
     pub fn key(&mut self, key: Key) -> BarNav {
         if let Some(focus) = self.menu.as_mut() {
             match key {
@@ -209,6 +227,7 @@ impl TopBar {
             let Item::Tab(tab) = item else { continue };
             let look = Look::new(focused && index == self.focus && self.menu.is_none(), *tab == self.tab);
             let pill = Rect::new(x, BAND_Y + TRACK_PAD, *w, PILL_H);
+            ui.hit(pill, Spot::new(0, 0, index));
             let (fill, ink) = tab_colors(look);
             if let Some(fill) = fill {
                 ui.gfx.rect(pill, PILL_H / 2.0, fill);
@@ -233,6 +252,7 @@ impl TopBar {
         let avatar = Rect::new(1872.0 - TRACK_PAD - AVATAR_D, BAND_Y + TRACK_PAD, AVATAR_D, AVATAR_D);
         let chip = Rect::new(avatar.x - TRACK_PAD - self.unfurl, BAND_Y, AVATAR_D + 2.0 * TRACK_PAD + self.unfurl, BAND_H);
         material(ui, chip, avatar_focus);
+        ui.hit(chip, Spot::new(0, 0, self.items.len() - 1));
         if self.unfurl > 1.0 && name_w + 38.0 > 0.0 {
             let shown = ((self.unfurl / (name_w + 38.0) - 0.4) / 0.6).clamp(0.0, 1.0);
             ui.gfx.clip(Some(chip));
@@ -259,6 +279,7 @@ impl TopBar {
             for (index, (icon, tab)) in MENU.iter().enumerate() {
                 let label = tab.map_or(t("Exit"), Tab::label);
                 let r = Rect::new(panel.x + 16.0, panel.y + 16.0 + index as f32 * 68.0, panel.w - 32.0, 64.0);
+                ui.hit(r, Spot::new(1, 0, index));
                 let look = index == menu_focus;
                 let r = if look { r.scaled(1.03) } else { r };
                 if look {

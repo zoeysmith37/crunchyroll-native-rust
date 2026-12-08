@@ -13,17 +13,26 @@ use serde_json::json;
 use crate::gfx::{Color, Font, Icon, Rect};
 use crate::platform::Key;
 
-use super::controls::{DropNav, Dropdown};
+use super::controls::{DROPDOWN_AREA, DropNav, Dropdown, OPTION_AREA};
 use super::feed::{DETAIL_DIM_SHADE, DETAIL_SHADE};
 use super::i18n::{Text, t, tr};
+use super::pointer::{self, Spot};
 use super::theme::*;
-use super::ui::{Backdrop, HeroSize, HeroView, Look, Ui, row_scroll};
+use super::ui::{Backdrop, HeroSize, HeroView, Look, Ui, row_arrow_spots, row_scroll};
 use super::worker::{Command, Event, Query};
 use super::{Env, Nav, Page, State};
 
 pub const NO_PLAYER: Text = Text::Key("Playback is coming in a future version.");
 
 static NEXT_KEY: AtomicU64 = AtomicU64::new(1 << 40);
+
+/// The pointer's areas: an action (by its place in the row), a season tab, a tool (mark, sort), an episode, a
+/// card of Similar or Música.
+const ACTION_AREA: u8 = 50;
+const SEASON_AREA: u8 = 51;
+const TOOL_AREA: u8 = 52;
+const EPISODE_AREA: u8 = 53;
+const EXTRA_AREA: u8 = 54;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Action {
@@ -435,6 +444,59 @@ impl Page for ShowPage {
         }
     }
 
+    fn hover(&mut self, spot: Spot) {
+        if let Some(view) = self.audio_view.as_mut() {
+            let open = view.subtitles.open.is_some() || view.audio.open.is_some();
+            match spot.area {
+                OPTION_AREA if open => {
+                    let dropdown = if spot.row == 0 { &mut view.subtitles } else { &mut view.audio };
+                    dropdown.hover(spot.index);
+                }
+                DROPDOWN_AREA if !open => view.field = spot.row.min(1),
+                _ => {}
+            }
+            return;
+        }
+        if self.failed {
+            return;
+        }
+        self.placed = true;
+        match spot.area {
+            ACTION_AREA => {
+                self.zone = Zone::Actions;
+                self.action = spot.index;
+            }
+            // a season opens on a click (not on resting there, as with the arrows: the pointer passes over tabs)
+            SEASON_AREA => {
+                self.zone = Zone::Seasons;
+                self.season_focus = spot.index;
+                self.season_rest = None;
+            }
+            TOOL_AREA => {
+                self.zone = Zone::Tools;
+                self.tool = spot.index.min(1);
+            }
+            EPISODE_AREA => {
+                self.zone = Zone::Episodes;
+                self.episode_focus = spot.index;
+            }
+            EXTRA_AREA => {
+                if let Some(extra) = self.extra.as_mut() {
+                    self.zone = Zone::Extra;
+                    extra.focus = spot.index;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn click(&mut self, spot: Spot, _at: (f32, f32), env: &mut Env) -> Option<Nav> {
+        // a click away from an open list closes it
+        let view = self.audio_view.as_ref()?;
+        let open = view.subtitles.open.is_some() || view.audio.open.is_some();
+        (open && spot.area != OPTION_AREA).then(|| self.key_audio(Key::Back, env))
+    }
+
     fn key(&mut self, key: Key, env: &mut Env) -> Nav {
         if self.audio_view.is_some() {
             return self.key_audio(key, env);
@@ -654,13 +716,13 @@ impl Page for ShowPage {
             for (index, (label, dropdown)) in [(t("SUBTITLES"), &view.subtitles), (t("AUDIO"), &view.audio)].into_iter().enumerate() {
                 field_title(ui, label, PAD + 6.0, y);
                 y += 36.0;
-                dropdown.draw(ui, PAD, y, focused && view.field == index);
+                dropdown.draw(ui, PAD, y, focused && view.field == index, index);
                 at.push(y);
                 y += 60.0 + 22.0;
             }
             // the open list over everything
-            view.subtitles.draw_list(ui, PAD, at[0]);
-            view.audio.draw_list(ui, PAD, at[1]);
+            view.subtitles.draw_list(ui, PAD, at[0], 0);
+            view.audio.draw_list(ui, PAD, at[1], 1);
             return;
         }
 
@@ -705,13 +767,16 @@ impl ShowPage {
             match action {
                 Action::Play => {
                     let label = self.play_label();
-                    x += glass_pill(ui, x, y, &label, look) + 16.0;
+                    let w = glass_pill(ui, x, y, &label, look);
+                    ui.hit(Rect::new(x, y, w, 64.0), Spot::new(ACTION_AREA, 0, index));
+                    x += w + 16.0;
                 }
                 Action::Star(stars) => {
                     if *stars == 1 {
                         x += 8.0;
                     }
                     let filled = show.my_rating.is_some_and(|r| *stars <= r);
+                    ui.hit(Rect::new(x - 3.0, y + 5.0, 54.0, 54.0), Spot::new(ACTION_AREA, 0, index));
                     let cx = x + 24.0;
                     let cy = y + 32.0;
                     if look.focused {
@@ -745,6 +810,7 @@ impl ShowPage {
                         _ => false,
                     };
                     glass_circle(ui, x + 32.0, y + 32.0, icon, Look::new(look.focused, selected));
+                    ui.hit(Rect::new(x, y, 64.0, 64.0), Spot::new(ACTION_AREA, 0, index));
                     x += 64.0 + 16.0;
                 }
             }
@@ -784,8 +850,12 @@ impl ShowPage {
                             continue;
                         }
                         let focus = focused && self.zone == Zone::Extra && index == extra.focus;
+                        ui.hit(Rect::new(x, cards_y, CARD_W, CARD_H + 84.0), Spot::new(EXTRA_AREA, 0, index));
                         ui.card(card, Rect::new(x, cards_y, CARD_W, CARD_H), focus, 1.0);
                     }
+                    let (left, right) = row_arrow_spots(cards.len(), extra.scroll, CARD_STEP, 4, 3);
+                    let spot = |index| Spot::new(EXTRA_AREA, 0, index);
+                    ui.row_arrows(cards_y + CARD_H / 2.0, left.map(spot), right.map(spot));
                 }
             }
             return;
@@ -822,8 +892,12 @@ impl ShowPage {
                         continue;
                     }
                     let focus = focused && self.zone == Zone::Episodes && index == self.episode_focus;
+                    ui.hit(Rect::new(x, cards_y, EP_W, EP_H + 110.0), Spot::new(EPISODE_AREA, 0, index));
                     ui.episode(card, Rect::new(x, cards_y, EP_W, EP_H), focus, 1.0);
                 }
+                let (left, right) = row_arrow_spots(list.len(), self.episode_scroll, EP_STEP, 4, 2);
+                let spot = |index| Spot::new(EPISODE_AREA, 0, index);
+                ui.row_arrows(cards_y + EP_H / 2.0, left.map(spot), right.map(spot));
                 for card in list.iter().skip((self.episode_scroll / EP_STEP) as usize + 4).take(2) {
                     if let Some(url) = &card.image {
                         ui.images.prefetch(ui.worker, url, super::ui::CARD_PICTURE);
@@ -855,6 +929,8 @@ impl ShowPage {
             ui.pill_plain(tools_x, y, 48.0, mark_label, Some(Icon::Check), 22.0, mark_look);
         }
         ui.pill_plain(tools_x + mark_w + 6.0, y, 48.0, sort_label, Some(Icon::Sort), 22.0, Look::new(in_tools && self.tool == 1, false));
+        ui.hit(Rect::new(tools_x, y, mark_w, 48.0), Spot::new(TOOL_AREA, 0, 0));
+        ui.hit(Rect::new(tools_x + mark_w + 6.0, y, sort_w, 48.0), Spot::new(TOOL_AREA, 0, 1));
 
         // season tabs, sliding to keep the focused one in view
         let strip_w = tools_x - 24.0 - PAD;
@@ -877,7 +953,8 @@ impl ShowPage {
             if end - target > strip_w - 64.0 {
                 target = end - strip_w + 64.0;
             }
-            self.tabs_scroll = approach(self.tabs_scroll, target.clamp(0.0, (total - strip_w).max(0.0)), ui.dt, 14.0);
+            let target = target.clamp(0.0, (total - strip_w).max(0.0));
+            self.tabs_scroll = approach(self.tabs_scroll, pointer::follow(self.tabs_scroll, target), ui.dt, 14.0);
         }
         ui.gfx.clip(Some(Rect::new(PAD, y - 6.0, strip_w, 60.0)));
         for (index, label) in labels.iter().enumerate() {
@@ -894,6 +971,7 @@ impl ShowPage {
             if let Some(fill) = fill {
                 ui.gfx.rect(Rect::new(x, y, w, 48.0), 24.0, fill);
             }
+            ui.hit(Rect::new(x, y, w, 48.0), Spot::new(SEASON_AREA, 0, index));
             ui.gfx.text(Font::SemiBold, 22.0, x + 22.0, y + 10.0, label, ink, Some(w - 44.0));
         }
         ui.gfx.clip(None);
