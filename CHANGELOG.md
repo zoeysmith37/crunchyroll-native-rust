@@ -1,5 +1,32 @@
 # Changelog
 
+## 1.0.6 — 2026-12-08
+
+The app's state machines, written down (`docs/state-machines.md`) and the reachable dead ends and races in them
+fixed, each with a regression test. Numbers are that file's issues.
+
+### Fixed
+
+- **A failed profile save no longer freezes the app** (SM-1): the editor swallowed every key, Back included, because
+  the failure never reached it.
+- **Nothing is stuck after a failed request any more** (SM-1): the sign-in screen without a code (OK asks again), the
+  start screen (it says so, tries again by itself, sooner with OK), home and music rows and feeds, season lists, and
+  the Next button after a failed lookup all recover. A few failed checks of the sign-in code are waited out instead
+  of quietly stopping.
+- **A network or clock problem at launch no longer signs you out** (SM-2): only Crunchyroll refusing the saved token
+  does; anything else keeps the session and tries again.
+- **Answers only land where they were asked for** (SM-3): rows from another profile or the other row order stay out
+  of Home; Back while a profile loads goes back to the profiles instead of quitting; the catalog only opens for the
+  profile still being switched to; a sign-out can't be followed by the old account's profiles.
+- **Leaving the player cancels what it was still opening** (SM-4), so no pipeline loads and no stream is held for
+  nobody, and the next video doesn't wait on it; only the newest request for a video is answered (changing subtitles
+  twice quickly could play the first choice); starting a video no longer blocks picture and catalog requests.
+
+### Changed
+
+- `serde_json`, `url` and `cookie` updated past their security advisories (SM-5).
+
+
 ## 1.0.5 — 2026-12-08
 
 ### Fixed

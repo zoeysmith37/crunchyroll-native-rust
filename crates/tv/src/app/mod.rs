@@ -1,7 +1,7 @@
 //! The app: a screen at a time before the catalog (start, sign-in code, profiles), then the catalog: a top bar of
 //! tabs over the tab's page. Pages opened from them (a show, an artist, settings from the profiles) stack on top,
 //! and a dialog can cover everything. Driven by the remote and by what the worker sends back; drawing is immediate
-//! mode, each frame draws the current state.
+//! mode, each frame draws the current state. docs/state-machines.md has the screens' transitions.
 
 mod alert;
 mod artist;
@@ -125,10 +125,25 @@ pub trait Page {
 }
 
 enum Screen {
-    Starting,
-    SignIn { code: Option<String>, expired: bool },
+    /// launch, and after signing out: the saved session is being checked. When that fails (no network yet,
+    /// Crunchyroll down) it says so and goes again by itself, sooner with OK.
+    Starting { failed: Option<Text>, failures: u32, retry_at: Option<Instant> },
+    /// a profile was chosen: the skeleton until it's the session's (Back goes back to the profiles)
+    Switching(String),
+    /// `failed`: no code could be had (OK asks again)
+    SignIn { code: Option<String>, expired: bool, failed: Option<Text> },
     Profiles(profiles::ProfilesScreen),
     Main(Box<Main>),
+}
+
+impl Screen {
+    fn starting() -> Screen {
+        Screen::Starting { failed: None, failures: 0, retry_at: None }
+    }
+
+    fn sign_in() -> Screen {
+        Screen::SignIn { code: None, expired: false, failed: None }
+    }
 }
 
 struct Main {
@@ -158,6 +173,12 @@ impl CrunchyApp {
     pub fn new() -> CrunchyApp {
         let dir = platform::data_dir();
         eprintln!("crunchy: data in {}", dir.display());
+        let worker = Worker::start(dir.clone());
+        CrunchyApp::with_worker(worker, &dir)
+    }
+
+    fn with_worker(worker: Worker, dir: &std::path::Path) -> CrunchyApp {
+        let dir = dir.to_path_buf();
         let settings = Settings::load(&dir);
         crunchy_player::set_debug(settings.debug_log || std::env::var("CRUNCHY_DEBUG").is_ok_and(|v| v != "0"));
         // overrides for the TV's Widevine library and the secure video path, if drm.json is there
@@ -167,7 +188,6 @@ impl CrunchyApp {
         i18n::apply(&settings.ui_language);
         let (width, height) = settings.surface_size();
         platform::set_surface_size(width, height);
-        let worker = Worker::start(dir);
         // CRUNCHY_DEMO=player (simulator): the player on a made-up episode, nothing signed in; player-last: the
         // series' last episode
         let demo_kind = std::env::var("CRUNCHY_DEMO").unwrap_or_default();
@@ -178,7 +198,7 @@ impl CrunchyApp {
         let app = CrunchyApp {
             worker,
             images: Images::default(),
-            screen: Screen::Starting,
+            screen: Screen::starting(),
             state: State { settings, account: Account::default(), watched: 0 },
             stack: Vec::new(),
             alert: None,
@@ -214,13 +234,27 @@ impl CrunchyApp {
         match event {
             Event::NeedsSignIn => {
                 self.stack.clear();
-                self.screen = Screen::SignIn { code: None, expired: false };
+                self.screen = Screen::sign_in();
                 self.worker.send(Command::RequestCode);
             }
+            Event::StartFailed(message) => {
+                if let Screen::Starting { failed, failures, retry_at } = &mut self.screen {
+                    *failures += 1;
+                    *retry_at = Some(Instant::now() + feed::retry_delay(*failures));
+                    *failed = Some(message);
+                }
+            }
             Event::Code { user_code } => {
-                if let Screen::SignIn { code, expired } = &mut self.screen {
+                if let Screen::SignIn { code, expired, failed } = &mut self.screen {
                     *code = Some(user_code);
                     *expired = false;
+                    *failed = None;
+                }
+            }
+            Event::CodeFailed(message) => {
+                if let Screen::SignIn { code, failed, .. } = &mut self.screen {
+                    *code = None;
+                    *failed = Some(message);
                 }
             }
             Event::CodeExpired => {
@@ -229,20 +263,29 @@ impl CrunchyApp {
                 }
             }
             Event::Profiles(profiles) => {
-                if matches!(self.screen, Screen::Starting) {
+                if matches!(self.screen, Screen::Starting { .. }) {
                     eprintln!("crunchy: profiles {:.2} s after start", self.started.elapsed().as_secs_f32());
                 }
                 self.state.account.profiles = profiles;
-                if matches!(self.screen, Screen::Starting | Screen::SignIn { .. }) {
+                if matches!(self.screen, Screen::Starting { .. } | Screen::SignIn { .. }) {
                     self.screen = Screen::Profiles(profiles::ProfilesScreen::new());
                 }
                 self.route(&Event::ProfileSaved);
             }
-            Event::ProfileReady(id, premium) => {
-                self.profile_at = Some(Instant::now());
-                self.state.account.current = Some(id);
-                self.state.account.premium = premium;
-                self.open_main();
+            // only the profile still being switched to: Back may have left for the profiles meanwhile
+            Event::ProfileReady(id, premium) => match &self.screen {
+                Screen::Switching(wanted) if *wanted == id => {
+                    self.profile_at = Some(Instant::now());
+                    self.state.account.current = Some(id);
+                    self.state.account.premium = premium;
+                    self.open_main();
+                }
+                _ => eprintln!("crunchy: profile {id} ready, but no longer wanted"),
+            },
+            Event::ProfileFailed(id) => {
+                if matches!(&self.screen, Screen::Switching(wanted) if *wanted == id) {
+                    self.screen = Screen::Profiles(profiles::ProfilesScreen::new());
+                }
             }
             Event::ContentLanguage => {
                 // everything shown was in the old language: start the catalog over, staying on the tab
@@ -266,7 +309,7 @@ impl CrunchyApp {
             Event::Error(message) => self.toast(message),
             Event::Info(message) => self.toast(message),
             other => {
-                if let Event::Row(0, _) = &other
+                if let Event::Row { index: 0, .. } = &other
                     && let Some(at) = self.profile_at.take()
                 {
                     eprintln!("crunchy: the home's first row {:.2} s after the profile", at.elapsed().as_secs_f32());
@@ -301,7 +344,7 @@ impl CrunchyApp {
                         AlertAction::Quit => return false,
                         AlertAction::SignOut => {
                             self.stack.clear();
-                            self.screen = Screen::Starting;
+                            self.screen = Screen::starting();
                             self.worker.send(Command::SignOut);
                         }
                         AlertAction::DeleteProfile(id) => {
@@ -327,12 +370,25 @@ impl CrunchyApp {
             }
         } else {
             match &mut self.screen {
-                Screen::Starting => return key != Key::Back,
-                Screen::SignIn { expired, .. } => {
+                Screen::Starting { failed, retry_at, .. } => {
+                    // OK after a failure: again now rather than when it's due
+                    if key == Key::Ok && failed.is_some() {
+                        *retry_at = None;
+                        self.worker.send(Command::Start);
+                    }
+                    return key != Key::Back;
+                }
+                Screen::Switching(_) => {
+                    if key == Key::Back {
+                        self.screen = Screen::Profiles(profiles::ProfilesScreen::new());
+                    }
+                    return true;
+                }
+                Screen::SignIn { expired, failed, .. } => {
                     match key {
                         Key::Back => return false,
-                        Key::Ok if *expired => {
-                            self.screen = Screen::SignIn { code: None, expired: false };
+                        Key::Ok if *expired || failed.is_some() => {
+                            self.screen = Screen::sign_in();
                             self.worker.send(Command::RequestCode);
                         }
                         _ => {}
@@ -404,10 +460,10 @@ impl CrunchyApp {
             Nav::SelectProfile(id) => {
                 self.worker.send(Command::SelectProfile(id.clone()));
                 self.state.account.current = Some(id.clone());
-                self.state.settings.last_profile = Some(id);
+                self.state.settings.last_profile = Some(id.clone());
                 self.state.settings.save();
                 // the skeleton until the profile is the session's
-                self.screen = Screen::Starting;
+                self.screen = Screen::Switching(id);
             }
             Nav::Alert(alert) => self.alert = Some(alert),
             Nav::Toast(text) => self.toast(text),
@@ -434,6 +490,21 @@ impl CrunchyApp {
             }
         };
         self.apply(Nav::Push(page));
+    }
+}
+
+impl CrunchyApp {
+    /// What happens each frame before the keys: the worker's answers, and a start that's due to go again.
+    fn tick(&mut self, now: Instant) {
+        while let Ok(event) = self.worker.events.try_recv() {
+            self.handle_event(event);
+        }
+        if let Screen::Starting { retry_at, .. } = &mut self.screen
+            && retry_at.is_some_and(|at| now >= at)
+        {
+            *retry_at = None;
+            self.worker.send(Command::Start);
+        }
     }
 }
 
@@ -479,9 +550,7 @@ impl platform::App for CrunchyApp {
         }
         self.frame += 1;
         self.images.next_frame(gfx);
-        while let Ok(event) = self.worker.events.try_recv() {
-            self.handle_event(event);
-        }
+        self.tick(now);
         for key in keys {
             if !self.handle_key(*key) {
                 return false;
@@ -502,8 +571,15 @@ impl platform::App for CrunchyApp {
             page.draw(&mut ui, &self.state, self.alert.is_none());
         } else {
             match &mut self.screen {
-                Screen::Starting => signin::draw_starting(&mut ui),
-                Screen::SignIn { code, expired } => signin::draw_sign_in(&mut ui, code.as_deref(), *expired),
+                Screen::Starting { failed, .. } => {
+                    let failed = failed.as_ref().map(|message| message.get());
+                    signin::draw_starting(&mut ui, failed.as_deref());
+                }
+                Screen::Switching(_) => signin::draw_starting(&mut ui, None),
+                Screen::SignIn { code, expired, failed } => {
+                    let failed = failed.as_ref().map(|message| message.get());
+                    signin::draw_sign_in(&mut ui, code.as_deref(), *expired, failed.as_deref());
+                }
                 Screen::Profiles(screen) => screen.draw(&mut ui, &self.state),
                 Screen::Main(main) => {
                     let tab = main.bar.tab;
@@ -533,5 +609,139 @@ impl platform::App for CrunchyApp {
         }
         ui.gfx.end();
         true
+    }
+}
+
+/// What the pages' tests act with: settings in a folder of their own, no account, a worker with nothing behind it.
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+
+    pub fn dir() -> std::path::PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("crunchy-test-{}-{n}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    pub fn state() -> State {
+        State { settings: Settings::load(&dir()), account: Account::default(), watched: 0 }
+    }
+
+    /// The commands sent so far.
+    pub fn sent(commands: &mut tokio::sync::mpsc::UnboundedReceiver<Command>) -> Vec<Command> {
+        let mut out = Vec::new();
+        while let Ok(command) = commands.try_recv() {
+            out.push(command);
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::testing::sent;
+    use super::*;
+    use crunchy_core::account::Profile;
+
+    fn app() -> (CrunchyApp, tokio::sync::mpsc::UnboundedReceiver<Command>, std::sync::mpsc::Sender<Event>) {
+        let (worker, commands, events) = Worker::detached();
+        let app = CrunchyApp::with_worker(worker, &testing::dir());
+        (app, commands, events)
+    }
+
+    fn profiles(ids: &[&str]) -> Profiles {
+        Profiles {
+            list: ids.iter().map(|id| Profile { id: id.to_string(), ..Default::default() }).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_failed_start_goes_again_by_itself_and_sooner_with_ok() {
+        let (mut app, mut commands, events) = app();
+        assert!(matches!(sent(&mut commands)[..], [Command::Start]));
+        events.send(Event::StartFailed(Text::Plain("dns".into()))).unwrap();
+        let now = Instant::now();
+        app.tick(now);
+        assert!(matches!(&app.screen, Screen::Starting { failed: Some(_), failures: 1, retry_at: Some(_) }));
+        // before: the skeleton stayed for good, with no way on but quitting
+        assert!(app.handle_key(Key::Ok), "OK doesn't quit");
+        assert!(matches!(sent(&mut commands)[..], [Command::Start]), "OK goes again now");
+        events.send(Event::StartFailed(Text::Plain("dns".into()))).unwrap();
+        app.tick(now);
+        assert!(sent(&mut commands).is_empty(), "not straight away");
+        app.tick(now + Duration::from_secs(3600));
+        assert!(matches!(sent(&mut commands)[..], [Command::Start]), "again once it's due");
+        app.tick(now + Duration::from_secs(7200));
+        assert!(sent(&mut commands).is_empty(), "once per failure, not every frame");
+    }
+
+    #[test]
+    fn a_sign_in_code_that_couldnt_be_had_is_asked_for_again_with_ok() {
+        let (mut app, mut commands, events) = app();
+        sent(&mut commands);
+        events.send(Event::NeedsSignIn).unwrap();
+        app.tick(Instant::now());
+        assert!(matches!(sent(&mut commands)[..], [Command::RequestCode]));
+        // the morning of 8 December: the TV's clock made every certificate "not valid yet"
+        events.send(Event::CodeFailed(Text::Plain("certificate not valid yet".into()))).unwrap();
+        app.tick(Instant::now());
+        assert!(matches!(&app.screen, Screen::SignIn { code: None, failed: Some(_), .. }));
+        assert!(app.handle_key(Key::Ok));
+        assert!(matches!(sent(&mut commands)[..], [Command::RequestCode]), "before: OK did nothing");
+        assert!(matches!(&app.screen, Screen::SignIn { code: None, expired: false, failed: None }));
+        events.send(Event::Code { user_code: "ABC123".into() }).unwrap();
+        app.tick(Instant::now());
+        assert!(matches!(&app.screen, Screen::SignIn { code: Some(code), .. } if code == "ABC123"));
+        assert!(app.handle_key(Key::Ok));
+        assert!(sent(&mut commands).is_empty(), "a code on screen isn't replaced by OK");
+    }
+
+    #[test]
+    fn back_while_a_profile_loads_goes_back_to_the_profiles_and_its_late_answer_is_dropped() {
+        let (mut app, mut commands, events) = app();
+        events.send(Event::Profiles(profiles(&["a", "b"]))).unwrap();
+        app.tick(Instant::now());
+        assert!(matches!(app.screen, Screen::Profiles(_)));
+        sent(&mut commands);
+        app.apply(Nav::SelectProfile("a".into()));
+        assert!(matches!(&app.screen, Screen::Switching(id) if id == "a"));
+        assert!(matches!(&sent(&mut commands)[..], [Command::SelectProfile(id)] if id == "a"));
+        // before: Back on the skeleton quit the app
+        assert!(app.handle_key(Key::Back), "Back doesn't quit");
+        assert!(matches!(app.screen, Screen::Profiles(_)));
+        events.send(Event::ProfileReady("a".into(), true)).unwrap();
+        app.tick(Instant::now());
+        assert!(matches!(app.screen, Screen::Profiles(_)), "the catalog doesn't open over the profiles");
+        // another profile, with the first one's answer arriving late
+        app.apply(Nav::SelectProfile("b".into()));
+        events.send(Event::ProfileReady("a".into(), true)).unwrap();
+        app.tick(Instant::now());
+        assert!(matches!(&app.screen, Screen::Switching(id) if id == "b"));
+        events.send(Event::ProfileReady("b".into(), false)).unwrap();
+        app.tick(Instant::now());
+        assert!(matches!(app.screen, Screen::Main(_)));
+        assert_eq!(app.state.account.current.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn a_profile_that_couldnt_be_switched_to_leaves_the_profiles_up() {
+        let (mut app, mut commands, events) = app();
+        events.send(Event::Profiles(profiles(&["a"]))).unwrap();
+        app.tick(Instant::now());
+        app.apply(Nav::SelectProfile("a".into()));
+        sent(&mut commands);
+        events.send(Event::ProfileFailed("a".into())).unwrap();
+        app.tick(Instant::now());
+        assert!(matches!(app.screen, Screen::Profiles(_)), "before: the skeleton until the profiles came back");
+        // a stale failure for a profile no longer wanted changes nothing
+        app.apply(Nav::SelectProfile("a".into()));
+        events.send(Event::ProfileFailed("z".into())).unwrap();
+        app.tick(Instant::now());
+        assert!(matches!(&app.screen, Screen::Switching(id) if id == "a"));
     }
 }

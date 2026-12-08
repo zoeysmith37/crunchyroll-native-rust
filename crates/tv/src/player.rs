@@ -363,7 +363,11 @@ mod tv {
         };
         let media = Media { video: video_rendition, audio: audio_rendition };
         let setup = Setup { app_id: crate::platform::app_id(), window_id, from };
-        Player::start(media, cdm, setup, tokio::runtime::Handle::current())
+        // blocking: it waits for the last pipeline to give the decoder back (up to 5 s) and loads over luna, which
+        // would hold one of the worker's two threads (pictures and the catalog) all that time. If this request is
+        // cancelled meanwhile, the player is dropped when it's made, which unloads it.
+        let runtime = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || Player::start(media, cdm, setup, runtime)).await?
     }
 
     /// A rendition's track (from its init segment) and media segments.

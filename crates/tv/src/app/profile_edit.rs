@@ -281,7 +281,8 @@ impl Page for ProfileEdit {
                 }
             }
             Event::ProfileSaved if self.saving => self.done = true,
-            Event::Error(_) => self.saving = false,
+            // the worker's error shows as a toast; the form is the user's again, to fix and save or leave
+            Event::ProfileSaveFailed => self.saving = false,
             _ => {}
         }
     }
@@ -292,7 +293,8 @@ impl Page for ProfileEdit {
 
     fn key(&mut self, key: Key, env: &mut Env) -> Nav {
         if self.saving {
-            return Nav::Stay;
+            // while it saves, only leaving: the answer then goes nowhere (the profiles reload either way)
+            return if key == Key::Back { Nav::Back } else { Nav::Stay };
         }
         if self.picker.is_some() {
             self.key_picker(key);
@@ -491,4 +493,29 @@ fn draw_picker(ui: &mut Ui, albums: &[Album], picker: &mut Picker, current: &str
         ui.picture(Some(&url), r, r.w / 2.0, 1.0, 170);
     }
     ui.gfx.clip(None);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::testing::state;
+    use crate::app::worker::Worker;
+
+    #[test]
+    fn a_save_that_failed_gives_the_form_back() {
+        let (worker, _commands, _events) = Worker::detached();
+        let mut state = state();
+        let mut env = Env { worker: &worker, state: &mut state };
+        let mut page = ProfileEdit::edit(Profile { id: "p".into(), ..Default::default() });
+        page.saving = true;
+        // before: every key, Back too, was swallowed for as long as the app ran (the failure never arrived)
+        assert!(matches!(page.key(Key::Ok, &mut env), Nav::Stay));
+        assert!(matches!(page.key(Key::Back, &mut env), Nav::Back), "Back leaves while it saves");
+        page.event(&Event::ProfileSaveFailed, &mut env);
+        assert!(!page.saving);
+        assert!(!page.finished());
+        page.saving = true;
+        page.event(&Event::ProfileSaved, &mut env);
+        assert!(page.finished(), "a save that went through closes the form");
+    }
 }

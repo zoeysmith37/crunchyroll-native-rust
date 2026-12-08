@@ -45,9 +45,10 @@ pub enum Command {
     /// the profiles again, to switch
     Profiles,
     SelectProfile(String),
-    /// the home rows; `continue_first` puts "continue watching" first
-    LoadHome { continue_first: bool },
-    LoadRow(usize, RowSpec),
+    /// the home rows; `continue_first` puts "continue watching" first. `key` (from [`next_key`]) comes back with the
+    /// answers, so a page only takes its own (a home made before a profile switch, or in the other order, doesn't)
+    LoadHome { key: u64, continue_first: bool },
+    LoadRow { key: u64, index: usize, spec: RowSpec },
     /// a show's page (series or movie listing)
     Show(String),
     /// a season's episodes, or a movie listing's movies
@@ -60,8 +61,8 @@ pub enum Command {
     Grid { key: u64, query: Query, start: usize, count: usize },
     Categories,
     SeasonalTags,
-    MusicFeed,
-    MusicRow(usize, MusicRow),
+    MusicFeed { key: u64 },
+    MusicRow { key: u64, index: usize, row: MusicRow },
     /// a show's songs
     Featured(String),
     /// a show's genres
@@ -78,8 +79,12 @@ pub enum Command {
     /// pictures to have on disk, most wanted first, in place of what was asked before (only what's near the focus
     /// now is worth the network): two at a time; ones already downloading finish
     Download(Vec<String>),
-    /// an episode or movie to play: its id, and the audio, subtitles, height and start wanted
-    Play { id: String, wanted: Wanted },
+    /// an episode or movie to play: its id, and the audio, subtitles, height and start wanted. `request` (from
+    /// [`next_key`]) comes back with the answer; a newer one (or [`Command::StopPlay`]) cancels it, since the TV has
+    /// one decoder and every stream opened counts against the account
+    Play { id: String, wanted: Wanted, request: u64 },
+    /// the player closed: no request up to this one is wanted any more
+    StopPlay { request: u64 },
     /// where an episode or movie was left, in seconds
     SavePlayhead { id: String, seconds: u32 },
     /// the episode after (or before) this one
@@ -108,31 +113,45 @@ pub enum Query {
 
 pub enum Event {
     NeedsSignIn,
+    /// the saved session couldn't be checked (no network, Crunchyroll down): it's kept, and starting goes again
+    StartFailed(Text),
     Code { user_code: String },
     CodeExpired,
+    /// no code could be had, or asking whether it was entered kept failing: OK asks again
+    CodeFailed(Text),
     Profiles(Profiles),
     /// the profile chosen is the session's now: the catalog can load (and whether the account pays)
     ProfileReady(String, bool),
-    Home(Vec<RowSpec>),
-    Row(usize, Vec<Card>),
+    /// switching to this profile failed: the profiles stay
+    ProfileFailed(String),
+    Home { key: u64, specs: Vec<RowSpec> },
+    HomeFailed(u64),
+    Row { key: u64, index: usize, cards: Vec<Card> },
+    RowFailed { key: u64, index: usize },
     /// logos, art and facts for the hero, by show id
     Heroes(HashMap<String, Hero>),
     Show(Show),
     ShowFailed(String),
     Episodes(String, Vec<Card>),
+    /// a season's (or movie listing's) list couldn't be had: asking again is up to the page
+    EpisodesFailed(String),
     Watchlist(String, bool),
     MarkedWatched(String),
     Grid { key: u64, start: usize, page: Page },
     GridFailed(u64),
     Categories(Vec<Named>),
     SeasonalTags(Vec<Named>),
-    MusicFeed(Vec<MusicRow>),
-    MusicRow(usize, Vec<Card>),
+    MusicFeed { key: u64, rows: Vec<MusicRow> },
+    MusicFeedFailed(u64),
+    MusicRow { key: u64, index: usize, cards: Vec<Card> },
+    MusicRowFailed { key: u64, index: usize },
     Featured(String, Vec<Card>),
     Genres(String, Vec<String>),
     Artist { card: Card, videos: Vec<Card>, concerts: Vec<Card> },
     /// a profile change went through; the profiles follow
     ProfileSaved,
+    /// a profile change (or a new profile) didn't go through
+    ProfileSaveFailed,
     Avatars(Vec<Album>),
     Usernames(Vec<String>),
     Languages { audio: Vec<(String, String)>, subtitles: Vec<(String, String)> },
@@ -143,12 +162,13 @@ pub enum Event {
     Error(Text),
     /// a toast that isn't an error
     Info(Text),
-    /// the video asked for is playing (its id, the playback to control)
-    Playback(String, Arc<Playback>),
-    /// it couldn't be played (its id, why)
-    PlaybackFailed(String, Text),
-    /// the episode after (or before) the one with this id, if there's one
-    Adjacent { id: String, forward: bool, card: Option<Card> },
+    /// the video asked for is playing (its id, the request it answers, the playback to control)
+    Playback(String, u64, Arc<Playback>),
+    /// it couldn't be played (its id, the request, why)
+    PlaybackFailed(String, u64, Text),
+    /// the episode after (or before) the one with this id, if there's one; `failed`: it couldn't be looked up (so
+    /// `None` doesn't mean there's none)
+    Adjacent { id: String, forward: bool, card: Option<Card>, failed: bool },
     SkipEvents(String, Vec<SkipEvent>),
     /// a BIF loaded: its key and when each frame is, in milliseconds
     Bif { key: String, times: Vec<u32> },
@@ -183,7 +203,22 @@ struct Shared {
     downloads: AtomicU64,
     /// the seek thumbnails of the stream playing, and their key
     bif: std::sync::Mutex<Option<(String, Arc<Bif>)>>,
+    /// bumped whenever the session is replaced or dropped: an answer about the account that took its time (the
+    /// profiles) is only sent if the session it was asked of is still the one
+    session_gen: AtomicU64,
+    /// which [`Command::Play`] is wanted: requests only grow, so the newest one asked and the newest one stopped
+    /// decide it whatever order the commands' tasks run in ([`PlayRequests`])
+    plays: PlayRequests,
 }
+
+/// Keys for requests whose answers have to be told from older ones of the same kind.
+pub fn next_key() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1 << 50);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Asking whether the code was entered: how many failures in a row (a network blip) are waited out before giving up.
+const POLL_FAILURES: u32 = 5;
 
 impl Worker {
     pub fn start(dir: PathBuf) -> Worker {
@@ -218,6 +253,8 @@ impl Worker {
                         background: Semaphore::new(1),
                         downloads: AtomicU64::new(0),
                         bif: std::sync::Mutex::new(None),
+                        session_gen: AtomicU64::new(0),
+                        plays: PlayRequests::default(),
                     });
                     let images = shared.dir.join("images");
                     tokio::task::spawn_blocking(move || trim_images(&images));
@@ -249,6 +286,15 @@ impl Worker {
 
     pub fn send(&self, command: Command) {
         let _ = self.commands.send(command);
+    }
+
+    /// A worker with nothing behind it, for tests: what's sent to it comes out of the receiver, and events go in
+    /// through the sender.
+    #[cfg(test)]
+    pub fn detached() -> (Worker, mpsc::UnboundedReceiver<Command>, Sender<Event>) {
+        let (commands, receiver) = mpsc::unbounded_channel();
+        let (events, events_rx) = channel();
+        (Worker { commands, events: events_rx }, receiver, events)
     }
 }
 
@@ -397,10 +443,21 @@ async fn send_heroes(shared: &Shared, cards: &[Card]) -> Result<()> {
 }
 
 async fn send_profiles(shared: &Shared) -> Result<()> {
+    let generation = shared.session_gen.load(Ordering::SeqCst);
     let crunchy = crunchy(shared).await?;
     let profiles = account::profiles(&crunchy).await?;
-    let _ = shared.events.send(Event::Profiles(profiles));
+    // signed out (or in again) meanwhile: these are another session's
+    if shared.session_gen.load(Ordering::SeqCst) == generation {
+        let _ = shared.events.send(Event::Profiles(profiles));
+    }
     Ok(())
+}
+
+/// Makes `session` the one in use (or none), so answers about the one before are told apart.
+async fn set_session(shared: &Shared, session: Option<Session>) -> Option<Session> {
+    let mut slot = shared.session.lock().await;
+    shared.session_gen.fetch_add(1, Ordering::SeqCst);
+    std::mem::replace(&mut *slot, session)
 }
 
 /// Forgets what belongs to the profile shown: its catalog context and the hero facts asked for.
@@ -433,58 +490,31 @@ fn without_queries(text: &str) -> String {
 async fn handle(shared: &Arc<Shared>, command: Command) -> Result<()> {
     match command {
         Command::Start => {
-            let store = Store::new(&shared.dir);
-            let mut restored = Session::restore(store, platform(shared, false).await?, locale()).await;
-            if restored.is_err() {
-                // the app credentials were switched off: fetch the current ones once and retry
-                restored = Session::restore(Store::new(&shared.dir), platform(shared, true).await?, locale()).await;
-            }
-            match restored? {
-                Some(session) => {
-                    *shared.session.lock().await = Some(session);
-                    send_profiles(shared).await?;
-                }
-                None => {
-                    let _ = shared.events.send(Event::NeedsSignIn);
-                }
+            if let Err(error) = start(shared).await {
+                // the session on disk is kept: the start screen says so and goes again
+                let _ = shared.events.send(Event::StartFailed(short_error(&error)));
+                return Err(error);
             }
         }
         Command::RequestCode => {
-            let platform = platform(shared, false).await?;
-            let client = platform.http_client()?;
-            let store = Store::new(&shared.dir);
-            let device = Session::device_for(&store)?;
-            // a code lasts 5 minutes: show a fresh one when it runs out, and only after half an hour ask for OK
-            for _ in 0..CODE_RENEWALS {
-                let code = auth::request_code(&client, &platform).await?;
-                let _ = shared.events.send(Event::Code { user_code: code.user_code.clone() });
-                let deadline = tokio::time::Instant::now() + code.expires_in;
-                while tokio::time::Instant::now() < deadline {
-                    tokio::time::sleep(code.interval).await;
-                    match auth::poll(&client, &platform, &device, &code).await? {
-                        Poll::Pending => continue,
-                        Poll::Expired => break,
-                        Poll::Authorized { refresh_token } => {
-                            let session = Session::from_refresh_token(store, platform, locale(), refresh_token).await?;
-                            *shared.session.lock().await = Some(session);
-                            return send_profiles(shared).await;
-                        }
-                    }
-                }
+            if let Err(error) = sign_in(shared).await {
+                let _ = shared.events.send(Event::CodeFailed(short_error(&error)));
+                return Err(error);
             }
-            let _ = shared.events.send(Event::CodeExpired);
         }
         Command::Profiles => send_profiles(shared).await?,
         Command::SelectProfile(id) => {
             {
                 let mut guard = shared.session.lock().await;
-                let session = guard.as_mut().context("not signed in")?;
+                let Some(session) = guard.as_mut() else {
+                    let _ = shared.events.send(Event::ProfileFailed(id));
+                    anyhow::bail!("not signed in");
+                };
                 if session.profile_id() != Some(id.as_str())
                     && let Err(error) = session.select_profile(&id).await
                 {
                     // back to the list the screen left for the skeleton
-                    drop(guard);
-                    send_profiles(shared).await?;
+                    let _ = shared.events.send(Event::ProfileFailed(id));
                     return Err(error);
                 }
             }
@@ -493,25 +523,42 @@ async fn handle(shared: &Arc<Shared>, command: Command) -> Result<()> {
             let premium = ctx(shared).await.map(|ctx| ctx.premium).unwrap_or(true);
             let _ = shared.events.send(Event::ProfileReady(id, premium));
         }
-        Command::LoadHome { continue_first } => {
-            let crunchy = crunchy(shared).await?;
-            let specs = catalog::home(&crunchy, continue_first).await?;
-            let _ = shared.events.send(Event::Home(specs));
+        Command::LoadHome { key, continue_first } => {
+            let specs = async { catalog::home(&crunchy(shared).await?, continue_first).await }.await;
+            match specs {
+                Ok(specs) => {
+                    let _ = shared.events.send(Event::Home { key, specs });
+                }
+                Err(error) => {
+                    let _ = shared.events.send(Event::HomeFailed(key));
+                    return Err(error);
+                }
+            }
         }
-        Command::LoadRow(index, spec) => {
+        Command::LoadRow { key, index, spec } => {
             let started = std::time::Instant::now();
-            let fast = match spec {
-                RowSpec::ContinueWatching => ctx(shared).await?.continue_watching().await.inspect_err(|error| {
-                    eprintln!("crunchy: continue watching from the discover history: {error:#}");
-                }),
-                _ => Err(anyhow::anyhow!("no quick way")),
-            };
-            let cards = match fast {
+            let cards = async {
+                let fast = match spec {
+                    RowSpec::ContinueWatching => ctx(shared).await?.continue_watching().await.inspect_err(|error| {
+                        eprintln!("crunchy: continue watching from the discover history: {error:#}");
+                    }),
+                    _ => Err(anyhow::anyhow!("no quick way")),
+                };
+                anyhow::Ok(match fast {
+                    Ok(cards) => cards,
+                    Err(_) => catalog::load_row(&crunchy(shared).await?, &spec).await?,
+                })
+            }
+            .await;
+            let cards = match cards {
                 Ok(cards) => cards,
-                Err(_) => catalog::load_row(&crunchy(shared).await?, &spec).await?,
+                Err(error) => {
+                    let _ = shared.events.send(Event::RowFailed { key, index });
+                    return Err(error);
+                }
             };
             eprintln!("crunchy: row {index} in {:.2} s", started.elapsed().as_secs_f32());
-            let _ = shared.events.send(Event::Row(index, cards.clone()));
+            let _ = shared.events.send(Event::Row { key, index, cards: cards.clone() });
             send_heroes(shared, &cards).await?;
         }
         Command::Show(id) => match ctx(shared).await?.show(&id).await {
@@ -524,9 +571,20 @@ async fn handle(shared: &Arc<Shared>, command: Command) -> Result<()> {
             }
         },
         Command::Episodes(id, kind) => {
-            let ctx = ctx(shared).await?;
-            let cards = if kind == Kind::MovieListing { ctx.movies(&id).await? } else { ctx.episodes(&id).await? };
-            let _ = shared.events.send(Event::Episodes(id, cards));
+            let cards = async {
+                let ctx = ctx(shared).await?;
+                if kind == Kind::MovieListing { ctx.movies(&id).await } else { ctx.episodes(&id).await }
+            }
+            .await;
+            match cards {
+                Ok(cards) => {
+                    let _ = shared.events.send(Event::Episodes(id, cards));
+                }
+                Err(error) => {
+                    let _ = shared.events.send(Event::EpisodesFailed(id));
+                    return Err(error);
+                }
+            }
         }
         Command::SetWatchlist(id, on) => {
             let result = ctx(shared).await?.set_watchlist(&id, on).await;
@@ -538,10 +596,23 @@ async fn handle(shared: &Arc<Shared>, command: Command) -> Result<()> {
             ctx(shared).await?.rate(&id, kind, Some(stars)).await?;
         }
         Command::MarkWatched { id, season } => {
-            let ctx = ctx(shared).await?;
-            ctx.mark_watched(&id).await?;
-            if season {
-                let cards = ctx.episodes(&id).await?;
+            let marked = async {
+                let ctx = ctx(shared).await?;
+                ctx.mark_watched(&id).await?;
+                if season { ctx.episodes(&id).await.map(Some) } else { Ok(None) }
+            }
+            .await;
+            let cards = match marked {
+                Ok(cards) => cards,
+                Err(error) => {
+                    // the season page stops showing it as being marked
+                    if season {
+                        let _ = shared.events.send(Event::EpisodesFailed(id));
+                    }
+                    return Err(error);
+                }
+            };
+            if let Some(cards) = cards {
                 let _ = shared.events.send(Event::Episodes(id.clone(), cards));
             } else {
                 let _ = shared.events.send(Event::Info(Text::Key("Marked as watched")));
@@ -568,14 +639,24 @@ async fn handle(shared: &Arc<Shared>, command: Command) -> Result<()> {
             let list = ctx(shared).await?.seasonal_tags().await?;
             let _ = shared.events.send(Event::SeasonalTags(list));
         }
-        Command::MusicFeed => {
-            let rows = ctx(shared).await?.music_feed().await?;
-            let _ = shared.events.send(Event::MusicFeed(rows));
-        }
-        Command::MusicRow(index, row) => {
-            let cards = ctx(shared).await?.music(row.kind, &row.ids).await?;
-            let _ = shared.events.send(Event::MusicRow(index, cards));
-        }
+        Command::MusicFeed { key } => match async { ctx(shared).await?.music_feed().await }.await {
+            Ok(rows) => {
+                let _ = shared.events.send(Event::MusicFeed { key, rows });
+            }
+            Err(error) => {
+                let _ = shared.events.send(Event::MusicFeedFailed(key));
+                return Err(error);
+            }
+        },
+        Command::MusicRow { key, index, row } => match async { ctx(shared).await?.music(row.kind, &row.ids).await }.await {
+            Ok(cards) => {
+                let _ = shared.events.send(Event::MusicRow { key, index, cards });
+            }
+            Err(error) => {
+                let _ = shared.events.send(Event::MusicRowFailed { key, index });
+                return Err(error);
+            }
+        },
         Command::Featured(id) => {
             let cards = ctx(shared).await?.featured_music(&id).await?;
             let _ = shared.events.send(Event::Featured(id, cards));
@@ -589,8 +670,11 @@ async fn handle(shared: &Arc<Shared>, command: Command) -> Result<()> {
             let _ = shared.events.send(Event::Artist { card, videos, concerts });
         }
         Command::UpdateProfile { id, fields } => {
-            let crunchy = crunchy(shared).await?;
-            account::update_profile(&crunchy, &id, fields.clone()).await?;
+            let updated = async { account::update_profile(&crunchy(shared).await?, &id, fields.clone()).await }.await;
+            if let Err(error) = updated {
+                let _ = shared.events.send(Event::ProfileSaveFailed);
+                return Err(error);
+            }
             let current = shared.session.lock().await.as_ref().and_then(|s| s.profile_id().map(String::from));
             if let Some(language) = fields.get("preferred_communication_language").and_then(Value::as_str)
                 && current.as_deref() == Some(id.as_str())
@@ -603,8 +687,11 @@ async fn handle(shared: &Arc<Shared>, command: Command) -> Result<()> {
             send_profiles(shared).await?;
         }
         Command::CreateProfile { fields } => {
-            let crunchy = crunchy(shared).await?;
-            account::create_profile(&crunchy, fields).await?;
+            let created = async { account::create_profile(&crunchy(shared).await?, fields).await }.await;
+            if let Err(error) = created {
+                let _ = shared.events.send(Event::ProfileSaveFailed);
+                return Err(error);
+            }
             let _ = shared.events.send(Event::ProfileSaved);
             send_profiles(shared).await?;
         }
@@ -659,17 +746,8 @@ async fn handle(shared: &Arc<Shared>, command: Command) -> Result<()> {
                 let _ = shared.events.send(Event::ImageFailed(url));
             }
         },
-        Command::Play { id, wanted } => {
-            let crunchy = crunchy(shared).await?;
-            let event = match player::open(&crunchy, &id, &wanted).await {
-                Ok(playback) => Event::Playback(id, Arc::new(playback)),
-                Err(error) => {
-                    eprintln!("crunchy: playing {id}: {error:#}");
-                    Event::PlaybackFailed(id, short_error(&error))
-                }
-            };
-            let _ = shared.events.send(event);
-        }
+        Command::Play { id, wanted, request } => play(shared, id, wanted, request).await,
+        Command::StopPlay { request } => shared.plays.stop(request),
         Command::Warm { id, audio } => player::warm(&crunchy(shared).await?, &id, audio.as_deref()).await,
         // the player's own requests go on quietly when they fail: the video plays on without them
         Command::SavePlayhead { id, seconds } => {
@@ -678,11 +756,15 @@ async fn handle(shared: &Arc<Shared>, command: Command) -> Result<()> {
             }
         }
         Command::Adjacent { id, forward } => {
-            let card = ctx(shared).await?.adjacent_episode(&id, forward).await.unwrap_or_else(|error| {
-                eprintln!("crunchy: the episode next to {id}: {error:#}");
-                None
-            });
-            let _ = shared.events.send(Event::Adjacent { id, forward, card });
+            // always answered: the player waits on it to go on (or to say it can't)
+            let (card, failed) = match async { ctx(shared).await?.adjacent_episode(&id, forward).await }.await {
+                Ok(card) => (card, false),
+                Err(error) => {
+                    eprintln!("crunchy: the episode next to {id}: {error:#}");
+                    (None, true)
+                }
+            };
+            let _ = shared.events.send(Event::Adjacent { id, forward, card, failed });
         }
         Command::SkipEvents(id) => {
             let events = ctx(shared).await?.skip_events(&id).await.unwrap_or_else(|error| {
@@ -720,13 +802,169 @@ async fn handle(shared: &Arc<Shared>, command: Command) -> Result<()> {
         }
         Command::SignOut => {
             forget_profile(shared).await;
-            if let Some(session) = shared.session.lock().await.take() {
+            if let Some(session) = set_session(shared, None).await {
                 session.sign_out()?;
             }
             let _ = shared.events.send(Event::NeedsSignIn);
         }
     }
     Ok(())
+}
+
+/// The session saved last time, or the sign-in screen when there's none (or it was refused).
+async fn start(shared: &Shared) -> Result<()> {
+    let mut restored = Session::restore(Store::new(&shared.dir), platform(shared, false).await?, locale()).await;
+    if restored.is_err() {
+        // the app credentials may have been switched off: fetch the current ones once and retry
+        restored = Session::restore(Store::new(&shared.dir), platform(shared, true).await?, locale()).await;
+    }
+    match restored? {
+        Some(session) => {
+            set_session(shared, Some(session)).await;
+            send_profiles(shared).await
+        }
+        None => {
+            let _ = shared.events.send(Event::NeedsSignIn);
+            Ok(())
+        }
+    }
+}
+
+/// Shows sign-in codes until one is entered (then signs in) or they've run out ([`Event::CodeExpired`]).
+async fn sign_in(shared: &Shared) -> Result<()> {
+    let platform = platform(shared, false).await?;
+    let client = platform.http_client()?;
+    let store = Store::new(&shared.dir);
+    let device = Session::device_for(&store)?;
+    // a code lasts 5 minutes: show a fresh one when it runs out, and only after half an hour ask for OK
+    for _ in 0..CODE_RENEWALS {
+        let code = auth::request_code(&client, &platform).await?;
+        let _ = shared.events.send(Event::Code { user_code: code.user_code.clone() });
+        let deadline = tokio::time::Instant::now() + code.expires_in;
+        let mut failures = PollFailures::default();
+        while tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(code.interval).await;
+            let polled = auth::poll(&client, &platform, &device, &code).await;
+            match failures.check(polled)? {
+                None | Some(Poll::Pending) => continue,
+                Some(Poll::Expired) => break,
+                Some(Poll::Authorized { refresh_token }) => {
+                    let session = Session::from_refresh_token(store, platform, locale(), refresh_token).await?;
+                    set_session(shared, Some(session)).await;
+                    return send_profiles(shared).await;
+                }
+            }
+        }
+    }
+    let _ = shared.events.send(Event::CodeExpired);
+    Ok(())
+}
+
+/// Which play request is wanted, and the task opening one: a newer request or a stop cancels the task of an older
+/// one, and an older one never cancels a newer one's (the commands' tasks can start in any order).
+#[derive(Default)]
+struct PlayRequests {
+    /// the newest request asked for
+    newest: AtomicU64,
+    /// the newest request stopped (the player closed): none up to it is wanted
+    stopped: AtomicU64,
+    /// the request being opened and its task
+    opening: std::sync::Mutex<Option<(u64, tokio::task::AbortHandle)>>,
+}
+
+impl PlayRequests {
+    fn want(&self, request: u64) {
+        self.newest.fetch_max(request, Ordering::SeqCst);
+    }
+
+    fn stop(&self, request: u64) {
+        self.stopped.fetch_max(request, Ordering::SeqCst);
+        let mut opening = self.opening.lock().unwrap();
+        if opening.as_ref().is_some_and(|(held, _)| *held <= request)
+            && let Some((_, task)) = opening.take()
+        {
+            task.abort();
+        }
+    }
+
+    fn is_current(&self, request: u64) -> bool {
+        self.newest.load(Ordering::SeqCst) == request && self.stopped.load(Ordering::SeqCst) < request
+    }
+
+    /// `task` opens `request`: it replaces (and cancels) an older one's; if it's the older one, or no longer wanted,
+    /// it's cancelled itself.
+    fn opening(&self, request: u64, task: tokio::task::AbortHandle) {
+        let mut opening = self.opening.lock().unwrap();
+        if !self.is_current(request) || opening.as_ref().is_some_and(|(held, _)| *held > request) {
+            task.abort();
+            return;
+        }
+        if let Some((_, previous)) = opening.replace((request, task)) {
+            previous.abort();
+        }
+    }
+}
+
+/// Polls that failed in a row: a few are waited out (the code is still good, the phone may be entering it), more is
+/// an error.
+#[derive(Default)]
+struct PollFailures(u32);
+
+impl PollFailures {
+    /// The poll's answer, `None` for a failure waited out, or the error once there have been too many.
+    fn check(&mut self, polled: Result<Poll>) -> Result<Option<Poll>> {
+        match polled {
+            Ok(poll) => {
+                self.0 = 0;
+                Ok(Some(poll))
+            }
+            Err(error) => {
+                self.0 += 1;
+                if self.0 >= POLL_FAILURES {
+                    return Err(error.context(format!("{} checks in a row failed", self.0)));
+                }
+                eprintln!("crunchy: checking the code failed ({}/{POLL_FAILURES}): {error:#}", self.0);
+                Ok(None)
+            }
+        }
+    }
+}
+
+/// Opens `id` for the player, cancelling what was being opened before (and dropping the answer if another request
+/// came meanwhile): one pipeline and one stream at a time.
+async fn play(shared: &Arc<Shared>, id: String, wanted: Wanted, request: u64) {
+    shared.plays.want(request);
+    let crunchy = match crunchy(shared).await {
+        Ok(crunchy) => crunchy,
+        Err(error) => {
+            if shared.plays.is_current(request) {
+                let _ = shared.events.send(Event::PlaybackFailed(id, request, short_error(&error)));
+            }
+            return;
+        }
+    };
+    let task = {
+        let (id, wanted) = (id.clone(), wanted.clone());
+        tokio::spawn(async move { player::open(&crunchy, &id, &wanted).await })
+    };
+    shared.plays.opening(request, task.abort_handle());
+    let opened = task.await;
+    let current = shared.plays.is_current(request);
+    let event = match opened {
+        // cancelled by a newer request or by the player closing
+        Err(error) if error.is_cancelled() => return,
+        Err(error) => Event::PlaybackFailed(id, request, Text::Plain(format!("{error}"))),
+        Ok(Ok(playback)) if current => Event::Playback(id, request, Arc::new(playback)),
+        // opened just as it stopped being wanted: dropping it here unloads it at once
+        Ok(Ok(_)) => return,
+        Ok(Err(error)) => {
+            eprintln!("crunchy: playing {id}: {error:#}");
+            Event::PlaybackFailed(id, request, short_error(&error))
+        }
+    };
+    if current {
+        let _ = shared.events.send(event);
+    }
 }
 
 async fn grid(shared: &Shared, query: &Query, start: usize, count: usize) -> Result<Page> {
@@ -913,6 +1151,72 @@ fn rgb565_dithered(rgb: &image::RgbImage) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    use super::{Poll, PlayRequests, PollFailures, POLL_FAILURES};
+
+    fn pending_task(runtime: &tokio::runtime::Runtime) -> tokio::task::JoinHandle<()> {
+        runtime.spawn(std::future::pending::<()>())
+    }
+
+    fn cancelled(runtime: &tokio::runtime::Runtime, task: tokio::task::JoinHandle<()>) -> bool {
+        runtime.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_millis(200), task).await.is_ok_and(|joined| joined.is_err_and(|error| error.is_cancelled()))
+        })
+    }
+
+    #[test]
+    fn a_newer_play_request_cancels_an_older_one_whatever_order_they_run_in() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let plays = PlayRequests::default();
+        // request 2 gets going before request 1 does
+        plays.want(2);
+        let newer = pending_task(&runtime);
+        plays.opening(2, newer.abort_handle());
+        plays.want(1);
+        assert!(!plays.is_current(1));
+        let older = pending_task(&runtime);
+        plays.opening(1, older.abort_handle());
+        assert!(cancelled(&runtime, older), "the older one stops");
+        assert!(plays.is_current(2), "before: the last to start won, even when it was the older request");
+        // a third replaces the second
+        plays.want(3);
+        let third = pending_task(&runtime);
+        plays.opening(3, third.abort_handle());
+        assert!(cancelled(&runtime, newer));
+        // the player closes
+        plays.stop(3);
+        assert!(!plays.is_current(3));
+        assert!(cancelled(&runtime, third));
+    }
+
+    #[test]
+    fn a_stop_that_runs_before_its_play_still_stops_it() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let plays = PlayRequests::default();
+        plays.stop(5);
+        plays.want(5);
+        assert!(!plays.is_current(5));
+        let task = pending_task(&runtime);
+        plays.opening(5, task.abort_handle());
+        assert!(cancelled(&runtime, task), "no pipeline is loaded for a player that already closed");
+        plays.want(6);
+        assert!(plays.is_current(6), "the next player's request is unaffected");
+    }
+
+    #[test]
+    fn a_few_failed_checks_of_the_code_are_waited_out() {
+        let mut failures = PollFailures::default();
+        for _ in 1..POLL_FAILURES {
+            assert!(matches!(failures.check(Err(anyhow::anyhow!("blip"))), Ok(None)));
+        }
+        // a success in between starts the count over
+        assert!(matches!(failures.check(Ok(Poll::Pending)), Ok(Some(Poll::Pending))));
+        for _ in 1..POLL_FAILURES {
+            assert!(matches!(failures.check(Err(anyhow::anyhow!("blip"))), Ok(None)));
+        }
+        // before: the first one ended the sign-in, with the code still on screen
+        assert!(failures.check(Err(anyhow::anyhow!("down"))).is_err());
+    }
+
     #[test]
     fn links_lose_their_queries() {
         let text = r#"Bif { key: "G1", url: "https://x/a.bif?Policy=abc&Signature=def" }"#;

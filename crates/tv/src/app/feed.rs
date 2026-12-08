@@ -21,12 +21,20 @@ pub struct FeedRow {
     pub requested: bool,
     pub focus: usize,
     pub scroll: f32,
+    /// the row couldn't load: how many times in a row, and when it's asked again
+    failures: u32,
+    retry_at: Option<Instant>,
 }
 
 impl FeedRow {
     pub fn new(title: Text) -> FeedRow {
-        FeedRow { title, cards: None, requested: false, focus: 0, scroll: 0.0 }
+        FeedRow { title, cards: None, requested: false, focus: 0, scroll: 0.0, failures: 0, retry_at: None }
     }
+}
+
+/// How long after a failed load something is asked again: 3 s, doubling up to a minute.
+pub fn retry_delay(failures: u32) -> Duration {
+    (Duration::from_secs(3) * 2u32.saturating_pow(failures.saturating_sub(1).min(5))).min(Duration::from_secs(60))
 }
 
 pub enum FeedNav {
@@ -79,18 +87,45 @@ impl Feed {
         row.cards.as_ref()?.get(row.focus)
     }
 
-    /// Rows near the one in view that should load now (marked as asked).
+    /// Rows near the one in view that should load now (marked as asked); one that failed comes again once its
+    /// retry is due.
     pub fn wanted(&mut self) -> Vec<usize> {
+        self.wanted_at(Instant::now())
+    }
+
+    fn wanted_at(&mut self, now: Instant) -> Vec<usize> {
         let mut out = Vec::new();
         let end = (self.row + 3).min(self.rows.len());
         for index in self.row.saturating_sub(1)..end {
             let row = &mut self.rows[index];
-            if !row.requested {
+            if !row.requested && row.retry_at.is_none_or(|at| now >= at) {
                 row.requested = true;
                 out.push(index);
             }
         }
         out
+    }
+
+    /// The row's cards arrived.
+    pub fn loaded(&mut self, index: usize, cards: Vec<Card>) {
+        if let Some(row) = self.rows.get_mut(index) {
+            row.cards = Some(cards);
+            row.failures = 0;
+            row.retry_at = None;
+        }
+    }
+
+    /// The row couldn't load: it's asked again later (while it's near the one in view).
+    pub fn load_failed(&mut self, index: usize) {
+        self.load_failed_at(index, Instant::now());
+    }
+
+    fn load_failed_at(&mut self, index: usize, now: Instant) {
+        if let Some(row) = self.rows.get_mut(index).filter(|row| row.cards.is_none()) {
+            row.requested = false;
+            row.failures += 1;
+            row.retry_at = Some(now + retry_delay(row.failures));
+        }
     }
 
     pub fn key(&mut self, key: Key) -> FeedNav {
@@ -349,3 +384,38 @@ pub const DETAIL_SHADE: Shade = Shade {
 
 /// The detail backdrop dimmed under the audio view.
 pub const DETAIL_DIM_SHADE: Shade = Shade { across: &[], down: &[(0.0, 0.78), (0.45, 0.90), (0.80, 1.0)] };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn feed(rows: usize) -> Feed {
+        Feed::new((0..rows).map(|_| FeedRow::new(Text::Plain("row".into()))).collect(), 170.0)
+    }
+
+    #[test]
+    fn a_row_that_failed_is_asked_again_later_not_never() {
+        let mut feed = feed(3);
+        let now = Instant::now();
+        assert_eq!(feed.wanted_at(now), vec![0, 1, 2]);
+        assert!(feed.wanted_at(now).is_empty(), "asked once");
+        feed.load_failed_at(1, now);
+        assert!(feed.wanted_at(now).is_empty(), "not straight away (no request storm)");
+        assert_eq!(feed.wanted_at(now + retry_delay(1)), vec![1], "again once the retry is due");
+        feed.load_failed_at(1, now);
+        assert!(feed.wanted_at(now + retry_delay(1)).is_empty(), "the second wait is longer");
+        assert_eq!(feed.wanted_at(now + retry_delay(2)), vec![1]);
+        feed.loaded(1, Vec::new());
+        assert!(feed.rows[1].cards.is_some());
+        feed.load_failed_at(1, now);
+        assert!(!feed.rows[1].requested || feed.rows[1].cards.is_some(), "a loaded row isn't unloaded by a late failure");
+        assert!(feed.wanted_at(now + Duration::from_secs(3600)).is_empty());
+    }
+
+    #[test]
+    fn retries_back_off_to_a_minute() {
+        assert_eq!(retry_delay(1), Duration::from_secs(3));
+        assert_eq!(retry_delay(2), Duration::from_secs(6));
+        assert_eq!(retry_delay(20), Duration::from_secs(60));
+    }
+}
