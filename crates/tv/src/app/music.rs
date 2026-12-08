@@ -28,6 +28,11 @@ pub struct MusicPage {
     results: Option<CardGrid>,
     zone: Zone,
     requested: bool,
+    /// the key of the feed asked for: answers with another are dropped
+    key: u64,
+    /// the feed couldn't be had: how many times in a row, and when it's asked again
+    failures: u32,
+    retry_at: Option<std::time::Instant>,
     grab: bool,
     heroes: HashMap<String, Hero>,
 }
@@ -41,9 +46,19 @@ impl MusicPage {
             results: None,
             zone: Zone::Feed,
             requested: false,
+            key: 0,
+            failures: 0,
+            retry_at: None,
             grab: true,
             heroes: HashMap::new(),
         }
+    }
+
+    fn load(&mut self, worker: &super::worker::Worker) {
+        self.requested = true;
+        self.retry_at = None;
+        self.key = super::worker::next_key();
+        worker.send(Command::MusicFeed { key: self.key });
     }
 
     fn search(&mut self) {
@@ -55,22 +70,31 @@ impl MusicPage {
 impl Page for MusicPage {
     fn shown(&mut self, env: &mut Env) {
         if !self.requested {
-            self.requested = true;
-            env.worker.send(Command::MusicFeed);
+            self.load(env.worker);
         }
         self.grab = true;
     }
 
     fn event(&mut self, event: &Event, env: &mut Env) {
         match event {
-            Event::MusicFeed(rows) => {
+            Event::MusicFeed { key, rows } if *key == self.key => {
+                self.failures = 0;
                 self.rows = rows.clone();
                 let feed_rows = rows.iter().map(|row| FeedRow::new(Text::Plain(row.title.clone()))).collect();
                 self.feed = Some(Feed::new(feed_rows, 250.0));
             }
-            Event::MusicRow(index, cards) => {
-                if let Some(row) = self.feed.as_mut().and_then(|feed| feed.rows.get_mut(*index)) {
-                    row.cards = Some(cards.clone());
+            Event::MusicFeedFailed(key) if *key == self.key => {
+                self.failures += 1;
+                self.retry_at = Some(std::time::Instant::now() + super::feed::retry_delay(self.failures));
+            }
+            Event::MusicRow { key, index, cards } if *key == self.key => {
+                if let Some(feed) = self.feed.as_mut() {
+                    feed.loaded(*index, cards.clone());
+                }
+            }
+            Event::MusicRowFailed { key, index } if *key == self.key => {
+                if let Some(feed) = self.feed.as_mut() {
+                    feed.load_failed(*index);
                 }
             }
             other => {
@@ -142,13 +166,17 @@ impl Page for MusicPage {
         if self.field.tick() {
             self.search();
         }
+        if self.retry_at.is_some_and(|at| std::time::Instant::now() >= at) {
+            self.load(ui.worker);
+        }
+        let key = self.key;
         let in_feed = focused && self.zone == Zone::Feed;
         match (self.results.as_mut(), self.feed.as_mut()) {
             (Some(grid), _) => grid.draw(ui, 226.0, 1056.0, in_feed, false),
             (None, Some(feed)) => {
                 for index in feed.wanted() {
                     if let Some(row) = self.rows.get(index) {
-                        ui.worker.send(Command::MusicRow(index, row.clone()));
+                        ui.worker.send(Command::MusicRow { key, index, row: row.clone() });
                     }
                 }
                 feed.draw(ui, &self.heroes, in_feed);

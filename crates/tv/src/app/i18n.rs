@@ -213,6 +213,13 @@ static ENTRIES: &[[&str; 6]] = &[
     ["The code expired. Press OK to get a new one.", "El código caducó. Pulsa OK para pedir otro.",
         "O código expirou. Pressione OK para gerar outro.", "Le code a expiré. Appuyez sur OK pour en obtenir un autre.",
         "Der Code ist abgelaufen. Drücke OK für einen neuen.", "Il codice è scaduto. Premi OK per riceverne un altro."],
+    ["Couldn’t reach Crunchyroll. Press OK to try again.", "No se pudo conectar con Crunchyroll. Pulsa OK para reintentar.",
+        "Não foi possível conectar à Crunchyroll. Pressione OK para tentar de novo.",
+        "Impossible de joindre Crunchyroll. Appuyez sur OK pour réessayer.",
+        "Crunchyroll ist nicht erreichbar. Drücke OK, um es erneut zu versuchen.",
+        "Impossibile raggiungere Crunchyroll. Premi OK per riprovare."],
+    ["Couldn’t load the episode", "No se pudo cargar el episodio", "Não foi possível carregar o episódio",
+        "Impossible de charger l’épisode", "Die Folge konnte nicht geladen werden", "Impossibile caricare l’episodio"],
     // the profiles
     ["Who’s going on an adventure?", "¿Quién se irá de aventura?", "Quem vai embarcar na aventura?", "Qui part à l’aventure\u{a0}?",
         "Wer zieht los ins Abenteuer?", "Chi parte all’avventura?"],

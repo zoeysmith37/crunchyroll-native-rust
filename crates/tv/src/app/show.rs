@@ -102,6 +102,9 @@ pub struct ShowPage {
     tool: usize,
     episodes: HashMap<String, Vec<Card>>,
     requested: HashSet<String>,
+    /// a list that couldn't be had: its id, how many times in a row, and when it's asked again (if it's still the
+    /// one shown)
+    list_retry: Option<(String, u32, std::time::Instant)>,
     newest_first: bool,
     episode_focus: usize,
     episode_scroll: f32,
@@ -142,6 +145,7 @@ impl ShowPage {
             tool: 0,
             episodes: HashMap::new(),
             requested: HashSet::new(),
+            list_retry: None,
             newest_first: false,
             episode_focus: 0,
             episode_scroll: 0.0,
@@ -183,6 +187,17 @@ impl ShowPage {
     /// What "play" starts: the show's next episode (with its progress), else the first one listed.
     fn to_play(&self) -> Option<Card> {
         self.show.as_ref().and_then(|show| show.up_next.clone()).or_else(|| self.episodes()?.first().cloned())
+    }
+
+    /// A list that failed: asked again once it's due, if it's still the one shown.
+    fn retry_list(&mut self, worker: &super::worker::Worker, now: std::time::Instant) {
+        if let Some((id, _, at)) = &self.list_retry
+            && now >= *at
+            && self.list_id().as_ref() == Some(id)
+            && !self.requested.contains(id)
+        {
+            self.request_list(worker);
+        }
     }
 
     fn request_list(&mut self, env_worker: &super::worker::Worker) {
@@ -369,7 +384,25 @@ impl Page for ShowPage {
                 self.request_list(env.worker);
             }
             Event::ShowFailed(id) if *id == self.id => self.failed = true,
+            Event::EpisodesFailed(id) if self.requested.contains(id) => {
+                if self.list_id().as_ref() == Some(id) {
+                    self.marking = false;
+                }
+                // a list already shown stays (marking it watched failed); one never had is asked again later
+                if !self.episodes.contains_key(id) {
+                    self.requested.remove(id);
+                    let failures = match &self.list_retry {
+                        Some((held, failures, _)) if held == id => failures + 1,
+                        _ => 1,
+                    };
+                    let at = std::time::Instant::now() + super::feed::retry_delay(failures);
+                    self.list_retry = Some((id.clone(), failures, at));
+                }
+            }
             Event::Episodes(id, cards) if self.requested.contains(id) => {
+                if self.list_retry.as_ref().is_some_and(|(held, ..)| held == id) {
+                    self.list_retry = None;
+                }
                 self.episodes.insert(id.clone(), cards.clone());
                 if self.list_id().as_ref() == Some(id) {
                     self.marking = false;
@@ -538,6 +571,7 @@ impl Page for ShowPage {
             (warm, Some(id)) => *warm = Some((id, Instant::now(), false)),
             (warm, None) => *warm = None,
         }
+        self.retry_list(ui.worker, std::time::Instant::now());
         // back from the player: what's next and how far each episode was watched come again
         match self.watched {
             None => self.watched = Some(state.watched),
@@ -902,4 +936,32 @@ fn glass_circle(ui: &mut Ui, cx: f32, cy: f32, icon: Icon, look: Look) {
         TEXT
     };
     ui.gfx.icon_centered(icon, cx, cy, 26.0, ink);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::testing::{sent, state};
+    use crate::app::worker::Worker;
+
+    #[test]
+    fn a_list_that_failed_is_asked_for_again_later() {
+        let (worker, mut commands, _events) = Worker::detached();
+        let mut state = state();
+        let card = Card { id: "M".into(), kind: Kind::MovieListing, ..Default::default() };
+        let mut page = ShowPage::new("M".into(), Kind::MovieListing, card, None);
+        page.shown(&mut Env { worker: &worker, state: &mut state });
+        assert!(sent(&mut commands).iter().any(|command| matches!(command, Command::Episodes(id, _) if id == "M")));
+        page.event(&Event::EpisodesFailed("M".into()), &mut Env { worker: &worker, state: &mut state });
+        let now = Instant::now();
+        page.retry_list(&worker, now);
+        assert!(sent(&mut commands).is_empty(), "not straight away");
+        // before: "M" stayed asked for, so nothing ever asked again and the list spun for good
+        page.retry_list(&worker, now + Duration::from_secs(3600));
+        assert!(matches!(&sent(&mut commands)[..], [Command::Episodes(id, _)] if id == "M"));
+        page.retry_list(&worker, now + Duration::from_secs(7200));
+        assert!(sent(&mut commands).is_empty(), "asked once, then it waits for the answer");
+        page.event(&Event::Episodes("M".into(), vec![]), &mut Env { worker: &worker, state: &mut state });
+        assert!(page.list_retry.is_none());
+    }
 }

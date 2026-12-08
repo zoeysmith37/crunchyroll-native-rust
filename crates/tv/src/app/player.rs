@@ -151,8 +151,10 @@ pub struct PlayerPage {
     /// what plays (the previous and next buttons change it)
     card: Card,
     wanted: Wanted,
-    /// the id last asked of the worker, to know its answer
+    /// the id last asked of the worker, and that request's key: only its answer is taken (an earlier request for the
+    /// same id, with other subtitles or quality, may answer later)
     requested: Option<String>,
+    request: u64,
     playback: Option<Arc<Playback>>,
     failed: Option<Text>,
     /// the picture has shown (until then the page draws its own background)
@@ -241,6 +243,7 @@ impl PlayerPage {
             card,
             wanted: Wanted { audio: None, subtitles: None, max_height: 1080, from },
             requested: None,
+            request: 0,
             playback: None,
             failed: None,
             started: false,
@@ -351,7 +354,8 @@ impl PlayerPage {
         }
         crunchy_player::debug_log!("crunchy: asking for {id} from {:?} (try {})", self.wanted.from, self.retries + 1);
         self.requested = Some(id.clone());
-        worker.send(Command::Play { id, wanted: self.wanted.clone() });
+        self.request = super::worker::next_key();
+        worker.send(Command::Play { id, wanted: self.wanted.clone(), request: self.request });
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -433,6 +437,10 @@ impl PlayerPage {
 
     fn leave_at(&mut self, worker: &Worker, position: Duration) -> Nav {
         self.save(worker, position);
+        // a version still being opened would load a pipeline and hold a stream for nothing
+        if self.request != 0 {
+            self.send(worker, Command::StopPlay { request: self.request });
+        }
         Nav::Back
     }
 
@@ -1062,7 +1070,9 @@ impl Page for PlayerPage {
 
     fn event(&mut self, event: &Event, env: &mut Env) {
         match event {
-            Event::Playback(id, playback) if self.requested.as_ref() == Some(id) && self.playback.is_none() => {
+            Event::Playback(id, request, playback)
+                if *request == self.request && self.requested.as_ref() == Some(id) && self.playback.is_none() =>
+            {
                 self.playback = Some(playback.clone());
                 self.saved_at = Instant::now();
                 self.activity = Instant::now();
@@ -1074,7 +1084,9 @@ impl Page for PlayerPage {
                     self.send(env.worker, Command::SkipEvents(version));
                 }
             }
-            Event::PlaybackFailed(id, message) if self.requested.as_ref() == Some(id) => self.failed_to_start(message.clone()),
+            Event::PlaybackFailed(id, request, message) if *request == self.request && self.requested.as_ref() == Some(id) => {
+                self.failed_to_start(message.clone())
+            }
             Event::SkipEvents(id, events) if *id == self.skips_for => {
                 let parts: Vec<String> = events.iter().map(|e| format!("{} {:.0}-{:.0} s", e.kind, e.start, e.end)).collect();
                 eprintln!("crunchy: skip events: {}", parts.join(", "));
@@ -1084,7 +1096,21 @@ impl Page for PlayerPage {
                 self.thumbs = Some((key.clone(), times.clone()));
             }
             Event::EpisodeRating(id, rating) if *id == self.card.id => self.rating = rating.clone(),
-            Event::Adjacent { id, forward, card } if *id == self.card.id => {
+            Event::Adjacent { id, forward, failed: true, .. } if *id == self.card.id => {
+                // unknown, not "none": the end asks again; a button press says it couldn't
+                if *forward {
+                    self.next_asked = false;
+                }
+                if self.adjacent == Some(*forward) {
+                    self.adjacent = None;
+                    if self.ended_at.is_some() {
+                        self.done = true;
+                    } else {
+                        self.say(Text::Key("Couldn’t load the episode"));
+                    }
+                }
+            }
+            Event::Adjacent { id, forward, card, failed: false } if *id == self.card.id => {
                 // the last episode can answer with itself
                 let card = card.clone().filter(|card| card.id != self.card.id);
                 if *forward {
@@ -1510,3 +1536,73 @@ fn clock(time: Duration) -> String {
 
 const SCREEN_W: f32 = crate::gfx::SCREEN_W;
 const SCREEN_H: f32 = crate::gfx::SCREEN_H;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::testing::{sent, state};
+    use crate::app::worker::Worker;
+
+    fn episode(id: &str) -> Card {
+        Card { id: id.into(), kind: Kind::Episode, ..Default::default() }
+    }
+
+    fn requested(commands: &[Command]) -> u64 {
+        commands
+            .iter()
+            .find_map(|command| match command {
+                Command::Play { request, .. } => Some(*request),
+                _ => None,
+            })
+            .expect("a Play")
+    }
+
+    #[test]
+    fn only_the_newest_request_for_a_version_is_answered() {
+        let (worker, mut commands, _events) = Worker::detached();
+        let mut state = state();
+        let mut page = PlayerPage::new(episode("E1"));
+        page.play(&worker, "E1".into());
+        let first = requested(&sent(&mut commands));
+        // the subtitles changed before the first answer: the same version asked for again
+        page.play(&worker, "E1".into());
+        let second = requested(&sent(&mut commands));
+        assert_ne!(first, second);
+        let mut env = Env { worker: &worker, state: &mut state };
+        // before: an answer was taken by id alone, so the first (old subtitles) won
+        page.event(&Event::PlaybackFailed("E1".into(), first, Text::Plain("late".into())), &mut env);
+        assert_eq!(page.retries, 0, "the older request's answer is dropped");
+        page.event(&Event::PlaybackFailed("E1".into(), second, Text::Plain("now".into())), &mut env);
+        assert_eq!(page.retries, 1);
+    }
+
+    #[test]
+    fn leaving_stops_what_was_still_being_opened() {
+        let (worker, mut commands, _events) = Worker::detached();
+        let mut page = PlayerPage::new(episode("E1"));
+        page.play(&worker, "E1".into());
+        let request = requested(&sent(&mut commands));
+        assert!(matches!(page.leave(&worker), Nav::Back));
+        // before: nothing told the worker, which loaded a pipeline and opened a stream for no one
+        assert!(sent(&mut commands).iter().any(|command| matches!(command, Command::StopPlay { request: r } if *r == request)));
+    }
+
+    #[test]
+    fn a_next_episode_that_couldnt_be_looked_up_doesnt_jam_the_button() {
+        let (worker, mut commands, _events) = Worker::detached();
+        let mut state = state();
+        let mut page = PlayerPage::new(episode("E1"));
+        page.ask_adjacent(&worker, true);
+        assert!(sent(&mut commands).iter().any(|command| matches!(command, Command::Adjacent { forward: true, .. })));
+        let failed = Event::Adjacent { id: "E1".into(), forward: true, card: None, failed: true };
+        page.event(&failed, &mut Env { worker: &worker, state: &mut state });
+        assert!(page.adjacent.is_none(), "before: no answer came, and Next was ignored from then on");
+        assert!(!page.done, "a failed lookup isn't \"there's no next episode\"");
+        page.ask_adjacent(&worker, true);
+        assert!(sent(&mut commands).iter().any(|command| matches!(command, Command::Adjacent { .. })), "Next asks again");
+        // at the end, a failure closes the player like the last episode does
+        page.ended_at = Some(Instant::now());
+        page.event(&failed, &mut Env { worker: &worker, state: &mut state });
+        assert!(page.done);
+    }
+}
