@@ -47,7 +47,7 @@ pub enum Command {
     SelectProfile(String),
     /// the home rows; `continue_first` puts "continue watching" first. `key` (from [`next_key`]) comes back with the
     /// answers, so a page only takes its own (a home made before a profile switch, or in the other order, doesn't)
-    LoadHome { key: u64, continue_first: bool },
+    LoadHome { key: u64, continue_first: bool, locale: String },
     LoadRow { key: u64, index: usize, spec: RowSpec },
     /// a show's page (series or movie listing)
     Show(String),
@@ -203,6 +203,9 @@ struct Shared {
     downloads: AtomicU64,
     /// the seek thumbnails of the stream playing, and their key
     bif: std::sync::Mutex<Option<(String, Arc<Bif>)>>,
+    /// the profiles fetched last and the session they're of (`session_gen`): the catalog's context takes the content
+    /// language from them rather than asking again on the way to Home
+    profiles: Mutex<Option<(u64, Profiles)>>,
     /// bumped whenever the session is replaced or dropped: an answer about the account that took its time (the
     /// profiles) is only sent if the session it was asked of is still the one
     session_gen: AtomicU64,
@@ -216,6 +219,9 @@ pub fn next_key() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1 << 50);
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
+
+/// How often the session's refresh token is checked for a renewed one to save.
+const TOKEN_CHECK: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Asking whether the code was entered: how many failures in a row (a network blip) are waited out before giving up.
 const POLL_FAILURES: u32 = 5;
@@ -254,10 +260,26 @@ impl Worker {
                         downloads: AtomicU64::new(0),
                         bif: std::sync::Mutex::new(None),
                         session_gen: AtomicU64::new(0),
+                        profiles: Mutex::new(None),
                         plays: PlayRequests::default(),
                     });
                     let images = shared.dir.join("images");
                     tokio::task::spawn_blocking(move || trim_images(&images));
+                    // the refresh token renews while the app runs: the one on disk follows
+                    let keeper = shared.clone();
+                    tokio::spawn(async move {
+                        let mut tick = tokio::time::interval(TOKEN_CHECK);
+                        loop {
+                            tick.tick().await;
+                            if let Some(session) = keeper.session.lock().await.as_mut() {
+                                match session.save_rotated_token().await {
+                                    Ok(true) => crunchy_player::debug_log!("crunchy: saved the renewed session"),
+                                    Ok(false) => {}
+                                    Err(error) => eprintln!("crunchy: {error:#}"),
+                                }
+                            }
+                        }
+                    });
                     while let Some(command) = receiver.recv().await {
                         let shared = shared.clone();
                         tokio::spawn(async move {
@@ -309,8 +331,10 @@ fn short_error(error: &anyhow::Error) -> Text {
     if text.is_empty() { Text::Key("Something went wrong") } else { Text::Plain(text) }
 }
 
+/// The locale sessions are signed in with (what crunchyroll-rs localises by default) and the catalog's fallback
+/// when the profile names no content language: the interface's. It was Spanish (es-419) whatever the interface was.
 fn locale() -> Locale {
-    Locale::es_419
+    Locale::from(i18n::lang().locale().to_string())
 }
 
 async fn platform(shared: &Shared, refresh: bool) -> Result<Platform> {
@@ -336,7 +360,7 @@ async fn ctx(shared: &Shared) -> Result<Ctx> {
         let session = guard.as_ref().context("not signed in")?;
         (session.crunchy.clone(), session.profile_id().map(String::from))
     };
-    let language = match account::profiles(&crunchy).await {
+    let language = match known_profiles(shared, &crunchy).await {
         Ok(profiles) => profiles
             .list
             .iter()
@@ -448,9 +472,21 @@ async fn send_profiles(shared: &Shared) -> Result<()> {
     let profiles = account::profiles(&crunchy).await?;
     // signed out (or in again) meanwhile: these are another session's
     if shared.session_gen.load(Ordering::SeqCst) == generation {
+        *shared.profiles.lock().await = Some((generation, profiles.clone()));
         let _ = shared.events.send(Event::Profiles(profiles));
     }
     Ok(())
+}
+
+/// The account's profiles: the ones fetched last for this session, else asked for.
+async fn known_profiles(shared: &Shared, crunchy: &crunchy_core::crunchyroll_rs::Crunchyroll) -> Result<Profiles> {
+    let generation = shared.session_gen.load(Ordering::SeqCst);
+    if let Some((held, profiles)) = shared.profiles.lock().await.as_ref()
+        && *held == generation
+    {
+        return Ok(profiles.clone());
+    }
+    account::profiles(crunchy).await
 }
 
 /// Makes `session` the one in use (or none), so answers about the one before are told apart.
@@ -523,8 +559,8 @@ async fn handle(shared: &Arc<Shared>, command: Command) -> Result<()> {
             let premium = ctx(shared).await.map(|ctx| ctx.premium).unwrap_or(true);
             let _ = shared.events.send(Event::ProfileReady(id, premium));
         }
-        Command::LoadHome { key, continue_first } => {
-            let specs = async { catalog::home(&crunchy(shared).await?, continue_first).await }.await;
+        Command::LoadHome { key, continue_first, locale } => {
+            let specs = async { catalog::home(&crunchy(shared).await?, continue_first, &locale).await }.await;
             match specs {
                 Ok(specs) => {
                     let _ = shared.events.send(Event::Home { key, specs });
@@ -670,6 +706,8 @@ async fn handle(shared: &Arc<Shared>, command: Command) -> Result<()> {
             let _ = shared.events.send(Event::Artist { card, videos, concerts });
         }
         Command::UpdateProfile { id, fields } => {
+            // changed: the next context mustn't take its language from the list before
+            *shared.profiles.lock().await = None;
             let updated = async { account::update_profile(&crunchy(shared).await?, &id, fields.clone()).await }.await;
             if let Err(error) = updated {
                 let _ = shared.events.send(Event::ProfileSaveFailed);
@@ -687,6 +725,8 @@ async fn handle(shared: &Arc<Shared>, command: Command) -> Result<()> {
             send_profiles(shared).await?;
         }
         Command::CreateProfile { fields } => {
+            // changed: the next context mustn't take its language from the list before
+            *shared.profiles.lock().await = None;
             let created = async { account::create_profile(&crunchy(shared).await?, fields).await }.await;
             if let Err(error) = created {
                 let _ = shared.events.send(Event::ProfileSaveFailed);
@@ -696,6 +736,8 @@ async fn handle(shared: &Arc<Shared>, command: Command) -> Result<()> {
             send_profiles(shared).await?;
         }
         Command::DeleteProfile(id) => {
+            // changed: the next context mustn't take its language from the list before
+            *shared.profiles.lock().await = None;
             let crunchy = crunchy(shared).await?;
             account::delete_profile(&crunchy, &id).await?;
             let _ = shared.events.send(Event::ProfileSaved);

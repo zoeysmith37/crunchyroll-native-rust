@@ -93,9 +93,10 @@ impl ProfileEdit {
 
     pub fn create() -> ProfileEdit {
         let profile = Profile {
-            content_language: "es-419".into(),
+            // titles and subtitles in the interface's language to start with (they were always Spanish)
+            content_language: super::i18n::lang().locale().into(),
             audio_language: "ja-JP".into(),
-            subtitle_language: "es-419".into(),
+            subtitle_language: super::i18n::lang().locale().into(),
             ..Default::default()
         };
         ProfileEdit::with(None, profile)

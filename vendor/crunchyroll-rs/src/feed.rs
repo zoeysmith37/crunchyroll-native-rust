@@ -1,5 +1,6 @@
 //! Feeds like home feed or news feed.
 
+use crate::Locale;
 use crate::Executor;
 use crate::common::{Pagination, PaginationBulkResultMeta, V2BulkResult, V2TypeBulkResult};
 use crate::search::{BrowseMediaType, BrowseOptions, BrowseSortType};
@@ -347,6 +348,35 @@ pub struct NewsFeed {
 
 impl Crunchyroll {
     /// Returns the home feed (shown when visiting the Crunchyroll index page).
+    /// [`Crunchyroll::home_feed`] in `locale` instead of the session's (patched in: the session's locale is fixed
+    /// when it's built, and the feed's row titles are in it).
+    pub fn home_feed_in(&self, locale: Locale) -> Pagination<HomeFeed> {
+        Pagination::new(
+            move |options| {
+                let locale = locale.clone();
+                async move {
+                    let endpoint = format!(
+                        "https://www.crunchyroll.com/content/v2/discover/{}/home_feed",
+                        options.executor.details.account_id()?
+                    );
+                    let result = options
+                        .executor
+                        .get(endpoint)
+                        .query(&[("n", options.page_size), ("start", options.start)])
+                        .query(&[("locale", locale)])
+                        .apply_preferred_audio_locale_query()
+                        .request::<V2BulkResult<HomeFeed, PaginationBulkResultMeta>>()
+                        .await?;
+                    Ok(result.into())
+                }
+                .boxed()
+            },
+            self.executor.clone(),
+            None,
+            None,
+        )
+    }
+
     pub fn home_feed(&self) -> Pagination<HomeFeed> {
         Pagination::new(
             |options| {

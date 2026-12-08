@@ -82,6 +82,11 @@ const STILL_FADE: Duration = Duration::from_millis(600);
 /// takes the decoder from an app the screensaver covers).
 const RETRIES: u32 = 2;
 const RETRY_AFTER: Duration = Duration::from_millis(1500);
+/// Times a video that stopped while playing (the network went, the CDN dropped it) is opened again where it was by
+/// itself, before it waits for OK; counted again after a minute of playing.
+const RESUMES: u32 = 3;
+const RESUME_AFTER: Duration = Duration::from_secs(2);
+const RESUMES_FORGOTTEN: Duration = Duration::from_secs(60);
 
 /// The qualities the menu offers, as the setting stores them.
 const QUALITIES: [&str; 6] = ["adaptive", "1080p", "720p", "480p", "360p", "240p"];
@@ -171,6 +176,9 @@ pub struct PlayerPage {
     /// tries of this start that failed, and when the next one goes
     retries: u32,
     retry_at: Option<Instant>,
+    /// it was playing (not paused) when last seen, and the times it was picked up again after stopping
+    was_playing: bool,
+    resumes: u32,
     /// the playback state logged last (detailed log)
     state_logged: Option<PlayState>,
     /// since when the picture has been waiting for data (a seek, a slow network)
@@ -254,6 +262,8 @@ impl PlayerPage {
             stopped_at: None,
             retries: 0,
             retry_at: None,
+            was_playing: false,
+            resumes: 0,
             state_logged: None,
             loading_since: None,
             previews: true,
@@ -583,6 +593,25 @@ impl PlayerPage {
     }
 
     /// A start that failed (before the picture showed): tried again a moment later, a few times, before saying so.
+    /// The video stopped at `at` after playing. While it was playing, it's opened again there by itself (a few
+    /// times): the network coming back is the usual end of it. Paused (the TV took the decoder under the screensaver)
+    /// or after those tries, it waits for OK.
+    fn stopped(&mut self, worker: &Worker, at: Duration, message: Text, now: Instant) {
+        self.save(worker, at);
+        platform::want_video_window(false);
+        if self.was_playing && self.resumes < RESUMES {
+            self.resumes += 1;
+            eprintln!("crunchy: playback stopped at {at:?} ({}); picking it up again ({}/{RESUMES})", message.get(), self.resumes);
+            self.wanted.from = at;
+            self.playback = None;
+            self.retry_at = Some(now + RESUME_AFTER);
+            self.say(Text::Key("Reconnecting…"));
+            return;
+        }
+        self.stopped_at = Some(at);
+        self.failed = Some(message);
+    }
+
     fn failed_to_start(&mut self, message: Text) {
         platform::want_video_window(false);
         self.playback = None;
@@ -1282,10 +1311,11 @@ impl Page for PlayerPage {
                     return;
                 }
                 let at = self.jump.map_or(status.position, |jump| jump.to);
-                self.stopped_at = Some(at);
-                self.save(ui.worker, at);
-                self.failed = Some(Text::Plain(message.clone()));
-                platform::want_video_window(false);
+                self.stopped(ui.worker, at, Text::Plain(message.clone()), Instant::now());
+                if self.playback.is_none() {
+                    self.draw_loading(ui, None, 1.0);
+                    self.draw_notice(ui);
+                }
                 return;
             }
             PlayState::Playing if !self.started => {
@@ -1301,6 +1331,14 @@ impl Page for PlayerPage {
         if !self.started {
             self.draw_loading(ui, None, 1.0);
             return;
+        }
+        match status.state {
+            PlayState::Playing => self.was_playing = true,
+            PlayState::Paused => self.was_playing = false,
+            _ => {}
+        }
+        if self.resumes > 0 && self.playing_since.is_some_and(|since| since.elapsed() >= RESUMES_FORGOTTEN) {
+            self.resumes = 0;
         }
         let paused = status.state == PlayState::Paused;
         if status.state == PlayState::Playing && self.saved_at.elapsed() >= SAVE_EVERY {
@@ -1574,6 +1612,46 @@ mod tests {
         assert_eq!(page.retries, 0, "the older request's answer is dropped");
         page.event(&Event::PlaybackFailed("E1".into(), second, Text::Plain("now".into())), &mut env);
         assert_eq!(page.retries, 1);
+    }
+
+    #[test]
+    fn a_video_that_stops_while_playing_picks_up_where_it_was_by_itself() {
+        let (worker, mut commands, _events) = Worker::detached();
+        let mut page = PlayerPage::new(episode("E1"));
+        page.play(&worker, "E1".into());
+        sent(&mut commands);
+        page.started = true;
+        page.was_playing = true;
+        let now = Instant::now();
+        let at = Duration::from_secs(600);
+        // before: the network going for a moment meant an error screen and OK
+        for _ in 0..RESUMES {
+            page.stopped(&worker, at, Text::Plain("connection reset".into()), now);
+            assert!(page.failed.is_none(), "no error screen");
+            assert_eq!(page.retry_at, Some(now + RESUME_AFTER), "opened again in a moment");
+            assert_eq!(page.wanted.from, at, "from where it stopped");
+            assert!(page.playback.is_none());
+        }
+        assert!(sent(&mut commands).iter().any(|command| matches!(command, Command::SavePlayhead { seconds: 600, .. })));
+        // a stream that keeps failing stops trying and waits for OK
+        page.retry_at = None;
+        page.stopped(&worker, at, Text::Plain("connection reset".into()), now);
+        assert!(page.failed.is_some());
+        assert_eq!(page.stopped_at, Some(at));
+        assert!(page.retry_at.is_none());
+    }
+
+    #[test]
+    fn a_video_that_stops_while_paused_waits_for_ok() {
+        let (worker, _commands, _events) = Worker::detached();
+        let mut page = PlayerPage::new(episode("E1"));
+        page.started = true;
+        page.was_playing = false;
+        // paused under the screensaver, the TV took the decoder: it doesn't start playing by itself
+        page.stopped(&worker, Duration::from_secs(60), Text::Plain("decoder taken".into()), Instant::now());
+        assert!(page.retry_at.is_none());
+        assert!(page.failed.is_some());
+        assert_eq!(page.stopped_at, Some(Duration::from_secs(60)));
     }
 
     #[test]

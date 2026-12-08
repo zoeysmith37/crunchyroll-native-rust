@@ -263,7 +263,8 @@ impl CrunchyApp {
                 }
             }
             Event::Profiles(profiles) => {
-                if matches!(self.screen, Screen::Starting { .. }) {
+                let launching = matches!(self.screen, Screen::Starting { .. });
+                if launching {
                     eprintln!("crunchy: profiles {:.2} s after start", self.started.elapsed().as_secs_f32());
                 }
                 self.state.account.profiles = profiles;
@@ -271,6 +272,13 @@ impl CrunchyApp {
                     self.screen = Screen::Profiles(profiles::ProfilesScreen::new());
                 }
                 self.route(&Event::ProfileSaved);
+                // the setting: at launch only (Back from Home still comes to the picker), and only a profile still there
+                let last = self.state.settings.last_profile.clone().filter(|id| {
+                    self.state.settings.open_last_profile && self.state.account.profiles.list.iter().any(|p| &p.id == id)
+                });
+                if launching && let Some(id) = last {
+                    self.apply(Nav::SelectProfile(id));
+                }
             }
             // only the profile still being switched to: Back may have left for the profiles meanwhile
             Event::ProfileReady(id, premium) => match &self.screen {
@@ -726,6 +734,37 @@ mod tests {
         app.tick(Instant::now());
         assert!(matches!(app.screen, Screen::Main(_)));
         assert_eq!(app.state.account.current.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn the_last_profile_opens_at_launch_when_the_setting_says_so() {
+        let (mut app, mut commands, events) = app();
+        app.state.settings.open_last_profile = true;
+        app.state.settings.last_profile = Some("b".into());
+        sent(&mut commands);
+        events.send(Event::Profiles(profiles(&["a", "b"]))).unwrap();
+        app.tick(Instant::now());
+        assert!(matches!(&app.screen, Screen::Switching(id) if id == "b"));
+        assert!(matches!(&sent(&mut commands)[..], [Command::SelectProfile(id)] if id == "b"));
+        // Back from the skeleton, or later from Home, reaches the picker and stays there
+        assert!(app.handle_key(Key::Back));
+        events.send(Event::Profiles(profiles(&["a", "b"]))).unwrap();
+        app.tick(Instant::now());
+        assert!(matches!(app.screen, Screen::Profiles(_)), "not reopened: only at launch");
+    }
+
+    #[test]
+    fn a_last_profile_that_is_gone_or_a_setting_off_leaves_the_picker() {
+        for (setting, last) in [(true, "deleted"), (false, "a")] {
+            let (mut app, mut commands, events) = app();
+            app.state.settings.open_last_profile = setting;
+            app.state.settings.last_profile = Some(last.into());
+            sent(&mut commands);
+            events.send(Event::Profiles(profiles(&["a"]))).unwrap();
+            app.tick(Instant::now());
+            assert!(matches!(app.screen, Screen::Profiles(_)));
+            assert!(sent(&mut commands).is_empty());
+        }
     }
 
     #[test]

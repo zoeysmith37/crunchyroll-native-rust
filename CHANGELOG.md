@@ -1,5 +1,38 @@
 # Changelog
 
+## 1.0.8 — 2026-12-08
+
+### Fixed
+
+- **Crunchyroll's curated Home rows ("Found family", "Action packed") are in the interface's language.** They were
+  always Spanish: sessions were signed in with a hard-coded `es-419`, and those titles come in the session's locale.
+  Home now asks for them in the interface's language (and again when it changes), sessions start in it, and the
+  catalog falls back to it when a profile names no content language.
+- New profiles start with titles and subtitles in the interface's language instead of Spanish.
+
+
+## 1.0.7 — 2026-12-08
+
+### Fixed
+
+- **The saved sign-in follows the one in use.** Crunchyroll hands back a new refresh token each time the session is
+  renewed while the app runs, and only the one from launch was saved; it's now saved whenever it changes (checked
+  every 15 s), so a long evening of watching doesn't end in the activation screen next time.
+- **A video that stops while playing picks up where it was by itself** ("Reconnecting…"), up to three times (counted
+  again after a minute of playing), instead of an error screen and OK. Stopping while paused (the TV taking the
+  decoder under the screensaver) still waits for OK.
+
+### Added
+
+- **Settings → Account → Open my last profile**: at launch, straight to the profile chosen last instead of the
+  picker (Back from Home still goes to the picker). Off unless turned on.
+
+### Changed
+
+- Faster to Home: the catalog takes the profile's content language from the profiles just fetched instead of asking
+  for them again.
+
+
 ## 1.0.6 — 2026-12-08
 
 The app's state machines, written down (`docs/state-machines.md`) and the reachable dead ends and races in them

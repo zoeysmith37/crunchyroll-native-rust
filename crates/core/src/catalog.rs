@@ -5,7 +5,7 @@ use anyhow::Result;
 use crunchyroll_rs::feed::HomeFeed;
 use crunchyroll_rs::list::WatchlistOptions;
 use crunchyroll_rs::search::BrowseOptions;
-use crunchyroll_rs::{Crunchyroll, MediaCollection, Series};
+use crunchyroll_rs::{Crunchyroll, Locale, MediaCollection, Series};
 use futures_util::StreamExt;
 use futures_util::future::join_all;
 
@@ -31,11 +31,12 @@ pub enum RowSpec {
     Featured(Vec<Card>),
 }
 
-/// The home feed's rows, in Crunchyroll's order, with "continue watching" moved first or second.
-pub async fn home(crunchy: &Crunchyroll, continue_first: bool) -> Result<Vec<RowSpec>> {
+/// The home feed's rows, in Crunchyroll's order, with "continue watching" moved first or second; the titles
+/// Crunchyroll gives its curated rows come in `locale`.
+pub async fn home(crunchy: &Crunchyroll, continue_first: bool, locale: &str) -> Result<Vec<RowSpec>> {
     let mut specs = Vec::new();
     let mut featured = Vec::new();
-    let mut feed = crunchy.home_feed().take(FEED_SIZE);
+    let mut feed = crunchy.home_feed_in(Locale::from(locale.to_string())).take(FEED_SIZE);
     while let Some(item) = feed.next().await {
         let Ok(item) = item else { continue };
         match item {
