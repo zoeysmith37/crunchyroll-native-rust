@@ -9,7 +9,7 @@ and video plays through the TV's own Widevine CDM and media pipeline.
 </p>
 
 <p align="center">
-This is a fork of <a href="https://github.com/powky/crunchyroll-native-rust/releases/latest"><b>crunchyroll-native-rust</b></a> modified to work correctly on later WebOS devices, with proper configurable SoftSubs, and the LG Magic Remote pointer for navigation. Various bugfixes and general improvements also included.
+This is a fork of <a href="https://github.com/powky/crunchyroll-native-rust/releases/latest"><b>crunchyroll-native-rust</b></a> modified to work correctly on later WebOS devices, with proper configurable SoftSubs, and the LG Magic Remote pointer for navigation. Various bugfixes and general improvements also included (R.I.P hard-coded Spanish UI).
 </p>
 
 <p align="center">
