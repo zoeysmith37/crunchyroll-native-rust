@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.0.9 — 2026-12-08
+
+### Changed
+
+- **Holding an arrow on the bar speeds up much faster**: the jump doubles every half second (5, 10, 20, 40, 80, 160,
+  300 s), five jumps a second, so about 3 s of holding covers 10 minutes and a whole episode takes about 3.5 s. A
+  jump is at most a tenth of the video; with the controls away, at most a minute. It used to step up every 2 s and
+  stop at 30 s a jump (2 minutes of video a second) unless the stream had seek thumbnails. A tap is still 5 s.
+
+### Fixed
+
+- **The knob no longer jumps back for a moment after a seek**: until the player has taken a seek in it still reports
+  where it was, and the bar showed that for a few frames. It now stays at the target until the picture's position
+  comes near it. A new scrub straight after a seek also starts from the target instead of the old position.
+
+
 ## 1.0.8 — 2026-12-08
 
 ### Fixed

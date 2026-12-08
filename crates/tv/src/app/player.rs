@@ -35,20 +35,22 @@ use super::{Env, Nav, Page, State};
 const HIDE_AFTER: Duration = Duration::from_secs(5);
 /// A jump is made once the arrows rest this long.
 const JUMP_SETTLE: Duration = Duration::from_millis(700);
-/// A held arrow jumps further the longer it's held: (held for at least, seconds a jump). Past 30 only on the bar
-/// with its thumbnails in view, where it's clear where the picture is going. Every new press starts at 5 again.
-const JUMP_LADDER: [(Duration, u64); 6] = [
-    (Duration::ZERO, 5),
-    (Duration::from_secs(2), 10),
-    (Duration::from_secs(4), 20),
-    (Duration::from_secs(6), 30),
-    (Duration::from_secs(8), 60),
-    (Duration::from_secs(11), 90),
-];
-/// A held arrow repeats ~10 times a second: it jumps at most this often (4 a second: 20 s of video a second at
-/// first, 120 at 30 s a jump).
-const JUMP_HELD_EVERY: Duration = Duration::from_millis(250);
-const JUMP_BLIND_MAX: u64 = 30;
+/// A held arrow jumps further the longer it's held, doubling every `JUMP_DOUBLES` (5, 10, 20, 40, 80, 160, 300 s a
+/// jump): about 3 s of holding goes 10 minutes, a whole episode about 3.5. A jump is at most a tenth of the video
+/// (so the end isn't flown past), and with the controls away (only the time to go by) at most `JUMP_BLIND_MAX`.
+/// Every new press starts at 5 again.
+const JUMP_FIRST: u64 = 5;
+const JUMP_DOUBLES: Duration = Duration::from_millis(500);
+const JUMP_MAX: u64 = 300;
+/// A held arrow repeats ~10 times a second: it jumps at most this often (5 a second: 25 s of video a second at
+/// first, 1500 at the top).
+const JUMP_HELD_EVERY: Duration = Duration::from_millis(200);
+const JUMP_BLIND_MAX: u64 = 60;
+/// After a seek the bar stays where it was sent until the picture's position comes within this of it (it lands on
+/// the keyframe before), or this long has passed: until the player has taken the seek in, it still reports where it
+/// was, and the knob jumped back for a few frames.
+const SEEK_NEAR: Duration = Duration::from_secs(3);
+const SEEK_HOLD: Duration = Duration::from_secs(3);
 /// The seek thumbnails are asked for this long after the picture starts (its first segments get the network).
 const THUMBS_AFTER: Duration = Duration::from_secs(4);
 const THUMB_W: f32 = 384.0;
@@ -176,6 +178,8 @@ pub struct PlayerPage {
     /// tries of this start that failed, and when the next one goes
     retries: u32,
     retry_at: Option<Instant>,
+    /// a seek sent and not yet taken in by the player: where to, and when
+    seeking: Option<(Duration, Instant)>,
     /// it was playing (not paused) when last seen, and the times it was picked up again after stopping
     was_playing: bool,
     resumes: u32,
@@ -262,6 +266,7 @@ impl PlayerPage {
             stopped_at: None,
             retries: 0,
             retry_at: None,
+            seeking: None,
             was_playing: false,
             resumes: 0,
             state_logged: None,
@@ -352,6 +357,7 @@ impl PlayerPage {
         self.opened_at = Instant::now();
         self.failed = None;
         self.jump = None;
+        self.seeking = None;
         self.ended_at = None;
         self.menu = None;
         self.skip_active = None;
@@ -425,9 +431,15 @@ impl PlayerPage {
     fn position(&self) -> Duration {
         match (&self.jump, &self.playback) {
             (Some(jump), _) => jump.to,
-            (None, Some(playback)) if self.started => playback.status().position,
+            (None, Some(playback)) if self.started => shown_position(self.seeking, playback.status().position, Instant::now()).0,
             _ => self.wanted.from,
         }
+    }
+
+    /// Sends the picture to `to`; the bar shows it there from now on.
+    fn seek_to(&mut self, playback: &Playback, to: Duration) {
+        playback.seek(to);
+        self.seeking = Some((to, Instant::now()));
     }
 
     /// Tells Crunchyroll where the video was left.
@@ -638,7 +650,8 @@ impl PlayerPage {
     fn jump(&mut self, playback: &Playback, forward: bool) {
         let status = playback.status();
         let now = Instant::now();
-        let seeing = self.focus == Focus::Bar && self.controls && self.thumbs.is_some();
+        // the bar in view: the time it's going to is shown (and the thumbnail, when the stream has them)
+        let seeing = self.focus == Focus::Bar && self.controls;
         // the same arrow still held (no key let go since): further the longer it's held; a new press starts over
         let releases = platform::releases();
         let held_since = match self.steps {
@@ -651,11 +664,8 @@ impl PlayerPage {
             _ => now,
         };
         self.steps = Some((forward, held_since, releases, now));
-        let held = now - held_since;
-        let step = JUMP_LADDER.iter().rev().find(|(after, _)| held >= *after).map_or(5, |(_, step)| *step);
-        let step = if seeing { step } else { step.min(JUMP_BLIND_MAX) };
-        let base = self.jump.map_or(status.position, |jump| jump.to);
-        let step = Duration::from_secs(step);
+        let step = Duration::from_secs(jump_step(now - held_since, seeing, status.duration));
+        let base = self.jump.map_or_else(|| shown_position(self.seeking, status.position, now).0, |jump| jump.to);
         let to = if forward {
             (base + step).min(status.duration.saturating_sub(Duration::from_secs(1)))
         } else {
@@ -1246,7 +1256,7 @@ impl Page for PlayerPage {
                 // the button below)
                 Key::Ok => {
                     if let Some(jump) = self.jump.take() {
-                        playback.seek(jump.to);
+                        self.seek_to(&playback, jump.to);
                     }
                 }
                 Key::Up if self.skip_active.is_some() => self.set_focus(Focus::Skip),
@@ -1294,10 +1304,14 @@ impl Page for PlayerPage {
         if let Some(jump) = self.jump
             && jump.at.elapsed() >= JUMP_SETTLE
         {
-            playback.seek(jump.to);
+            self.seek_to(&playback, jump.to);
             self.jump = None;
         }
         let status = playback.status();
+        let (shown, still_seeking) = shown_position(self.seeking, status.position, Instant::now());
+        if !still_seeking {
+            self.seeking = None;
+        }
         if self.state_logged.as_ref() != Some(&status.state) {
             crunchy_player::debug_log!("crunchy: playback {:?} at {:?} of {:?}", status.state, status.position, status.duration);
             self.state_logged = Some(status.state.clone());
@@ -1428,7 +1442,7 @@ impl Page for PlayerPage {
             draw_demo_picture(ui);
         }
         if self.shown > 0.0 {
-            self.draw_controls(ui, status.position, status.duration, paused, self.shown, thumb);
+            self.draw_controls(ui, shown, status.duration, paused, self.shown, thumb);
         }
         // waiting for data (after a seek, or a slow network): the spinner, once it isn't just a blink
         if status.state == PlayState::Loading {
@@ -1477,6 +1491,25 @@ impl Page for PlayerPage {
 
     fn finished(&self) -> bool {
         self.done
+    }
+}
+
+/// Seconds a jump goes after the arrow was held `held`: doubling from `JUMP_FIRST` every `JUMP_DOUBLES`, up to
+/// `JUMP_MAX`, a tenth of the video, and with the bar out of view `JUMP_BLIND_MAX`.
+fn jump_step(held: Duration, seeing: bool, duration: Duration) -> u64 {
+    let doublings = (held.as_millis() / JUMP_DOUBLES.as_millis()).min(16) as u32;
+    let step = JUMP_FIRST.saturating_mul(1 << doublings).min(JUMP_MAX);
+    // a tenth of the video, but never under the first steps (a short clip still moves)
+    let step = step.min((duration.as_secs() / 10).max(2 * JUMP_FIRST));
+    if seeing { step } else { step.min(JUMP_BLIND_MAX) }
+}
+
+/// Where the bar shows the picture: the target of a seek not yet taken in (`seeking`), until the player reports a
+/// position near it or `SEEK_HOLD` has passed, else what it reports. Also whether the seek is still waited on.
+fn shown_position(seeking: Option<(Duration, Instant)>, reported: Duration, now: Instant) -> (Duration, bool) {
+    match seeking {
+        Some((target, at)) if now.duration_since(at) < SEEK_HOLD && reported.abs_diff(target) > SEEK_NEAR => (target, true),
+        _ => (reported, false),
     }
 }
 
@@ -1652,6 +1685,45 @@ mod tests {
         assert!(page.retry_at.is_none());
         assert!(page.failed.is_some());
         assert_eq!(page.stopped_at, Some(Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn holding_an_arrow_speeds_up_exponentially() {
+        let episode = Duration::from_secs(24 * 60);
+        let step = |held_ms: u64, seeing: bool| jump_step(Duration::from_millis(held_ms), seeing, episode);
+        assert_eq!(step(0, true), 5, "a tap is still 5 s");
+        assert_eq!(step(600, true), 10);
+        assert_eq!(step(1200, true), 20);
+        assert_eq!(step(1800, true), 40);
+        assert_eq!(step(2400, true), 80);
+        assert_eq!(step(3000, true), 144, "a tenth of a 24-minute episode at most");
+        assert_eq!(step(60_000, true), 144);
+        assert_eq!(jump_step(Duration::from_secs(60), true, Duration::from_secs(2 * 3600)), JUMP_MAX, "a film goes faster");
+        assert_eq!(step(3000, false), JUMP_BLIND_MAX, "with the bar away, at most a minute a jump");
+        assert_eq!(jump_step(Duration::from_secs(60), true, Duration::from_secs(30)), 10, "a short clip still moves");
+        // how far holding goes, jumping every JUMP_HELD_EVERY: before, 4 s of holding went about 2 minutes
+        let mut went = 0;
+        let mut held = Duration::ZERO;
+        while held < Duration::from_secs(3) {
+            went += jump_step(held, true, episode);
+            held += JUMP_HELD_EVERY;
+        }
+        assert!(went >= 600, "3 s of holding goes at least 10 minutes, went {went} s");
+    }
+
+    #[test]
+    fn the_bar_doesnt_jump_back_while_a_seek_is_taken_in() {
+        let now = Instant::now();
+        let target = Duration::from_secs(600);
+        let seeking = Some((target, now));
+        // the player still reports where it was for a few frames: the bar stays at the target (before: it showed
+        // the old position for those frames)
+        assert_eq!(shown_position(seeking, Duration::from_secs(120), now + Duration::from_millis(100)), (target, true));
+        // it landed on the keyframe before: that's taken
+        assert_eq!(shown_position(seeking, Duration::from_secs(598), now + Duration::from_millis(400)), (Duration::from_secs(598), false));
+        // never held for long, whatever the player says
+        assert_eq!(shown_position(seeking, Duration::from_secs(120), now + SEEK_HOLD), (Duration::from_secs(120), false));
+        assert_eq!(shown_position(None, Duration::from_secs(120), now), (Duration::from_secs(120), false));
     }
 
     #[test]

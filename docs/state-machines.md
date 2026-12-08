@@ -211,6 +211,12 @@ Implicit state from `requested`/`request`, `playback`, `started`, `failed`, `sto
 | any | Back | | (page closed) | playhead saved, `StopPlay{request}` |
 | any | menu change (audio/subtitles/quality) | | Opening (same position) | new `request` |
 
+Seeking: `jump` (the knob moved, not yet sent) → after 700 ms of rest, or OK on the bar → `seeking(target)` (sent) →
+cleared once the player reports a position within 3 s of the target, or after 3 s. The bar shows `jump`, else the
+`seeking` target, else the player's position (**I14**: the knob never shows the position from before a seek that was
+sent). Holding an arrow doubles the jump every 0.5 s from 5 s, up to 300 s and a tenth of the video (60 s with the
+bar out of view); a new press starts at 5 s.
+
 Invariants: **I10b** a video that stops while playing is picked up again by itself a few times before it asks for
 OK, and never starts playing by itself after stopping while paused; **I11** only the newest request's answer is taken; **I12** leaving cancels whatever is still being
 opened; **I13** an `Adjacent` request is always answered, so `adjacent` never stays set.
