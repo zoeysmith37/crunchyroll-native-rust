@@ -1,6 +1,6 @@
 {
   "id": "com.crunchyroll.webos.native",
-  "version": "1.0.7",
+  "version": "1.0.8",
   "vendor": "Ian",
   "type": "native",
   "main": "crunchy",

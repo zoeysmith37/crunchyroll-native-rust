@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.0.8 — 2026-12-08
+
+### Fixed
+
+- **Crunchyroll's curated Home rows ("Found family", "Action packed") are in the interface's language.** They were
+  always Spanish: sessions were signed in with a hard-coded `es-419`, and those titles come in the session's locale.
+  Home now asks for them in the interface's language (and again when it changes), sessions start in it, and the
+  catalog falls back to it when a profile names no content language.
+- New profiles start with titles and subtitles in the interface's language instead of Spanish.
+
+
 ## 1.0.7 — 2026-12-08
 
 ### Fixed

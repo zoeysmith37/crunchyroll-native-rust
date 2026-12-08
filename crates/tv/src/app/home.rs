@@ -20,6 +20,8 @@ pub struct HomePage {
     requested: bool,
     /// the key of the home asked for last: answers with another (an older order, an earlier load) are dropped
     key: u64,
+    /// the interface's locale the rows were asked in (Crunchyroll's curated row titles come in it)
+    locale: &'static str,
     /// the rows' list couldn't be had: how many times in a row, and when it's asked again
     failures: u32,
     retry_at: Option<std::time::Instant>,
@@ -39,6 +41,7 @@ impl HomePage {
             heroes: HashMap::new(),
             requested: false,
             key: 0,
+            locale: "",
             failures: 0,
             retry_at: None,
             continue_first: false,
@@ -56,7 +59,8 @@ impl HomePage {
         self.feed = None;
         self.specs.clear();
         self.key = super::worker::next_key();
-        worker.send(Command::LoadHome { key: self.key, continue_first: self.continue_first });
+        self.locale = super::i18n::lang().locale();
+        worker.send(Command::LoadHome { key: self.key, continue_first: self.continue_first, locale: self.locale.into() });
     }
 }
 
@@ -68,6 +72,13 @@ impl Page for HomePage {
             self.load(env.worker);
         }
         self.grab = true;
+    }
+
+    /// The interface's language changed: Crunchyroll's row titles come again in it.
+    fn settings_changed(&mut self, env: &mut Env) {
+        if self.requested && self.locale != super::i18n::lang().locale() {
+            self.load(env.worker);
+        }
     }
 
     fn take_focus(&mut self) -> bool {
@@ -169,7 +180,10 @@ mod tests {
 
     fn key_of(commands: &[Command]) -> u64 {
         match commands {
-            [Command::LoadHome { key, .. }] => *key,
+            [Command::LoadHome { key, locale, .. }] => {
+                assert_eq!(locale, crate::app::i18n::lang().locale(), "asked in the interface's language");
+                *key
+            }
             other => panic!("expected one LoadHome, got {}", other.len()),
         }
     }
@@ -195,6 +209,21 @@ mod tests {
         assert!(page.feed.as_ref().unwrap().rows[0].cards.is_none(), "before: the old row 0 filled the new row 0");
         page.event(&Event::Row { key: second, index: 0, cards: vec![] }, &mut env);
         assert!(page.feed.as_ref().unwrap().rows[0].cards.is_some());
+    }
+
+    #[test]
+    fn the_rows_come_again_when_the_interface_language_changes() {
+        let (worker, mut commands, _events) = Worker::detached();
+        let mut state = state();
+        let mut page = HomePage::new();
+        page.shown(&mut Env { worker: &worker, state: &mut state });
+        key_of(&sent(&mut commands));
+        page.settings_changed(&mut Env { worker: &worker, state: &mut state });
+        assert!(sent(&mut commands).is_empty(), "the same language: nothing to reload");
+        // loaded in another language (here: as if the interface was Spanish then)
+        page.locale = "es-419";
+        page.settings_changed(&mut Env { worker: &worker, state: &mut state });
+        key_of(&sent(&mut commands));
     }
 
     #[test]

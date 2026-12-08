@@ -47,7 +47,7 @@ pub enum Command {
     SelectProfile(String),
     /// the home rows; `continue_first` puts "continue watching" first. `key` (from [`next_key`]) comes back with the
     /// answers, so a page only takes its own (a home made before a profile switch, or in the other order, doesn't)
-    LoadHome { key: u64, continue_first: bool },
+    LoadHome { key: u64, continue_first: bool, locale: String },
     LoadRow { key: u64, index: usize, spec: RowSpec },
     /// a show's page (series or movie listing)
     Show(String),
@@ -331,8 +331,10 @@ fn short_error(error: &anyhow::Error) -> Text {
     if text.is_empty() { Text::Key("Something went wrong") } else { Text::Plain(text) }
 }
 
+/// The locale sessions are signed in with (what crunchyroll-rs localises by default) and the catalog's fallback
+/// when the profile names no content language: the interface's. It was Spanish (es-419) whatever the interface was.
 fn locale() -> Locale {
-    Locale::es_419
+    Locale::from(i18n::lang().locale().to_string())
 }
 
 async fn platform(shared: &Shared, refresh: bool) -> Result<Platform> {
@@ -557,8 +559,8 @@ async fn handle(shared: &Arc<Shared>, command: Command) -> Result<()> {
             let premium = ctx(shared).await.map(|ctx| ctx.premium).unwrap_or(true);
             let _ = shared.events.send(Event::ProfileReady(id, premium));
         }
-        Command::LoadHome { key, continue_first } => {
-            let specs = async { catalog::home(&crunchy(shared).await?, continue_first).await }.await;
+        Command::LoadHome { key, continue_first, locale } => {
+            let specs = async { catalog::home(&crunchy(shared).await?, continue_first, &locale).await }.await;
             match specs {
                 Ok(specs) => {
                     let _ = shared.events.send(Event::Home { key, specs });

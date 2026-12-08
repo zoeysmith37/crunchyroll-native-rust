@@ -124,6 +124,11 @@ Page: `requested`, `key`, `failures`, `retry_at`, `feed`.
 | failed | frame | due | loading new `k` |
 | any | answer with another key | | unchanged (dropped) |
 | rows | Home shown with the other "continue watching first" order | | loading new `k` |
+| rows | interface language changed (Home only) | | loading new `k` |
+
+Home asks in the interface's locale (`LoadHome{locale}`, crunchyroll-rs `home_feed_in`): Crunchyroll's curated
+row titles ("Found family") come in it, beside the rows the app titles itself. Sessions are signed in with the
+interface's locale too (it was always `es-419`, so those titles were Spanish whatever the interface was).
 
 Row (`FeedRow`): `cards`, `requested`, `failures`, `retry_at`.
 
